@@ -364,6 +364,9 @@
               <button type="button" class="sp-btn-primary" style="background:#1d4ed8" onclick="spConvertLocalWord()">
                 📝 تحويل فوري إلى Word (.docx)
               </button>
+              <button type="button" class="sp-btn-primary" style="background:#d24726" onclick="spConvertLocalPptx()">
+                📽️ تحويل فوري إلى PowerPoint (.pptx)
+              </button>
               <span id="spQuickConvertStatus" style="font-size:13px;font-weight:700;color:#0f766e"></span>
             </div>
           </div>
@@ -568,6 +571,22 @@
             return;
           }
           const res = await fetch('/api/studio/html_to_word', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ html, filename: name }) });
+          const d = await res.json();
+          if (d.download_url) window.location.href = d.download_url;
+        };
+
+        window.spConvertLocalPptx = async function () {
+          const html = (document.getElementById('spQuickHtmlInput')?.value || '').trim();
+          const name = (document.getElementById('spQuickFilename')?.value || 'presentation_export').trim();
+          const statusEl = document.getElementById('spQuickConvertStatus');
+          if (!html) { if (statusEl) statusEl.textContent = '⚠️ الصق كود HTML أولاً'; return; }
+          if (window.LocalHtmlConverter && typeof window.LocalHtmlConverter.convertHtmlToPptxBlob === 'function') {
+            const out = window.LocalHtmlConverter.convertHtmlToPptxBlob(html, { filename: name, preserveHtmlTheme: true });
+            window.LocalHtmlConverter.triggerInstantDownload(out.blob, out.filename);
+            if (statusEl) statusEl.textContent = `⚡ تم تنزيل ${out.filename} محلياً خلال ${out.elapsedMs}ms (${out.slidesCount} شريحة)`;
+            return;
+          }
+          const res = await fetch('/api/pptx/html_to_pptx', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ html, title: name, preserve_html_theme: true }) });
           const d = await res.json();
           if (d.download_url) window.location.href = d.download_url;
         };

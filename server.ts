@@ -19,11 +19,15 @@ import {
   buildExcelFromHtml,
   buildPipelineMetrics,
   buildPptxFile,
+  buildPptxFromUploadedTemplate,
+  buildSlidePdfFile,
   extractFileContent,
   generateSlidesStructure,
   generateStudioAudioPreview,
   getGeminiClient,
+  getUploadedPptxTemplate,
   getVideoJob,
+  inspectUploadedPptxTemplate,
   parseHtmlDocument,
   parseHtmlToSlides,
   pptxChatReply,
@@ -910,7 +914,7 @@ async function startServer() {
   const eduTemplatesDir = path.join(publicDir, 'edu_templates');
   const examEditorDir = path.join(publicDir, 'exam_editor');
 
-  // Serve static assets from /static (qrcode.min.js, edu_image_cropper.js, edu_canva_studio.js, recharts_pipeline.js)
+  // Serve static assets from /static (qrcode.min.js, edu_image_cropper.js, edu_canva_studio.js, local_html_converter.js)
   app.use('/static', express.static(path.join(publicDir, 'static'), {
     setHeaders: (res) => {
       res.setHeader('Cache-Control', 'no-cache');
@@ -1530,17 +1534,51 @@ async function startServer() {
       ];
 
       const customTemplates = getAllStudioCanvaTemplates(body.canva_template_data);
-      const built = await buildPptxFile({
-        outputDir: STUDIO_OUTPUTS_DIR,
-        slides,
-        themeColor,
-        customTemplates,
-        coverData,
-        templateImages: allImgs,
-        fontName,
-        bodyFontSize,
-        filenamePrefix: title || slides[0]?.title || 'عرض_تقديمي',
-      });
+      const uploadedTemplateId = String(body.uploaded_template_id || '').trim();
+      const hasUploadedTpl = uploadedTemplateId && getUploadedPptxTemplate(uploadedTemplateId);
+      const built = hasUploadedTpl
+        ? await buildPptxFromUploadedTemplate({
+            templateId: uploadedTemplateId,
+            outputDir: STUDIO_OUTPUTS_DIR,
+            slides,
+            coverData,
+            templateImages: allImgs,
+            fontName,
+            bodyFontSize,
+            filenamePrefix: title || slides[0]?.title || 'عرض_تقديمي',
+            clearTemplateContent: body.clear_template_content !== false,
+            contentSlideIndex:
+              body.template_content_slide_idx !== undefined
+                ? Number(body.template_content_slide_idx)
+                : -1,
+          })
+        : await buildPptxFile({
+            outputDir: STUDIO_OUTPUTS_DIR,
+            slides,
+            themeColor,
+            customTemplates,
+            coverData,
+            templateImages: allImgs,
+            fontName,
+            bodyFontSize,
+            filenamePrefix: title || slides[0]?.title || 'عرض_تقديمي',
+          });
+
+      let pdfBuilt: { filename: string; filePath: string; numPages: number; themeName: string } | null = null;
+      const outFmt = String(body.output_format || 'pptx').toLowerCase();
+      if (outFmt === 'pdf' || outFmt === 'both') {
+        pdfBuilt = await buildSlidePdfFile({
+          outputDir: STUDIO_OUTPUTS_DIR,
+          slides,
+          themeColor,
+          customTemplates,
+          coverData,
+          uploadedTemplateId: hasUploadedTpl ? uploadedTemplateId : undefined,
+          contentSlideIndex:
+            body.template_content_slide_idx !== undefined ? Number(body.template_content_slide_idx) : -1,
+          filenamePrefix: title || slides[0]?.title || 'عرض_تقديمي',
+        });
+      }
 
       const elapsed = Math.max(40, Date.now() - t0);
       const wordCount = text.split(/\s+/).filter(Boolean).length;
@@ -1561,6 +1599,8 @@ async function startServer() {
         success: true,
         filename: built.filename,
         download_url: `/api/pptx/download/${encodeURIComponent(built.filename)}`,
+        pdf_filename: pdfBuilt?.filename || null,
+        pdf_download_url: pdfBuilt ? `/api/pptx/download/${encodeURIComponent(pdfBuilt.filename)}` : null,
         slides,
         num_slides: slides.length,
         theme_applied: built.themeName,
@@ -1569,6 +1609,30 @@ async function startServer() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       res.status(500).json({ error: msg });
+    }
+  });
+
+  // رفع وفحص قالب PowerPoint (.pptx) أو PDF (.pdf) محلي لاستخدامه مع تفريغ محتواه القديم
+  app.post('/api/pptx/upload_template', upload.single('file'), async (req, res) => {
+    try {
+      let buf: Buffer | null = req.file ? req.file.buffer : null;
+      let originalName = req.file ? req.file.originalname : String(req.body?.filename || 'template.pptx');
+
+      if (!buf && typeof req.body?.base64_data === 'string' && req.body.base64_data.trim()) {
+        const cleanB64 = req.body.base64_data.replace(/^data:[^;]+;base64,/, '').trim();
+        buf = Buffer.from(cleanB64, 'base64');
+      }
+
+      if (!buf || !buf.length) {
+        res.status(400).json({ error: 'يرجى اختيار ملف قالب PowerPoint (.pptx) أو PDF (.pdf) صالح.' });
+        return;
+      }
+
+      const meta = await inspectUploadedPptxTemplate(buf, originalName);
+      res.json({ success: true, template: meta });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(400).json({ error: msg });
     }
   });
 
@@ -1594,28 +1658,82 @@ async function startServer() {
         ...(rawCover?.logo_image ? [String(rawCover.logo_image)] : []),
         ...(Array.isArray(body.template_images) ? body.template_images : []),
       ];
-      const built = await buildPptxFile({
-        outputDir: STUDIO_OUTPUTS_DIR,
-        slides,
-        themeColor,
-        customTemplates,
-        coverData: rawCover
-          ? {
-              org: String(rawCover.organization || rawCover.org || ''),
-              presenter: String(rawCover.presenter || ''),
-              subtitle: String(rawCover.subtitle || ''),
-              date: String(rawCover.date || ''),
-              logo: String(rawCover.logo || ''),
-            }
-          : null,
-        templateImages: allImgs,
-        fontName: String(body.font_name || ''),
-        bodyFontSize: Number(body.body_font_size || 22) || 22,
-        filenamePrefix: title,
-        layoutOverride: matchedTpl?.layout,
-        htmlTheme: parsed.htmlTheme,
-        preserveHtmlTheme,
-      });
+      const uploadedTemplateId = String(body.uploaded_template_id || '').trim();
+      const hasUploadedTpl = uploadedTemplateId && getUploadedPptxTemplate(uploadedTemplateId);
+      const built = hasUploadedTpl
+        ? await buildPptxFromUploadedTemplate({
+            templateId: uploadedTemplateId,
+            outputDir: STUDIO_OUTPUTS_DIR,
+            slides,
+            coverData: rawCover
+              ? {
+                  title,
+                  org: String(rawCover.organization || rawCover.org || ''),
+                  presenter: String(rawCover.presenter || ''),
+                  subtitle: String(rawCover.subtitle || ''),
+                  date: String(rawCover.date || ''),
+                  logo: String(rawCover.logo || ''),
+                }
+              : null,
+            templateImages: allImgs,
+            fontName: String(body.font_name || ''),
+            bodyFontSize: Number(body.body_font_size || 22) || 22,
+            filenamePrefix: title,
+            clearTemplateContent: body.clear_template_content !== false,
+            contentSlideIndex:
+              body.template_content_slide_idx !== undefined
+                ? Number(body.template_content_slide_idx)
+                : -1,
+          })
+        : await buildPptxFile({
+            outputDir: STUDIO_OUTPUTS_DIR,
+            slides,
+            themeColor,
+            customTemplates,
+            coverData: rawCover
+              ? {
+                  org: String(rawCover.organization || rawCover.org || ''),
+                  presenter: String(rawCover.presenter || ''),
+                  subtitle: String(rawCover.subtitle || ''),
+                  date: String(rawCover.date || ''),
+                  logo: String(rawCover.logo || ''),
+                }
+              : null,
+            templateImages: allImgs,
+            fontName: String(body.font_name || ''),
+            bodyFontSize: Number(body.body_font_size || 22) || 22,
+            filenamePrefix: title,
+            layoutOverride: matchedTpl?.layout,
+            htmlTheme: parsed.htmlTheme,
+            preserveHtmlTheme,
+          });
+
+      let pdfBuilt: { filename: string; filePath: string; numPages: number; themeName: string } | null = null;
+      const outFmt = String(body.output_format || 'pptx').toLowerCase();
+      if (outFmt === 'pdf' || outFmt === 'both') {
+        pdfBuilt = await buildSlidePdfFile({
+          outputDir: STUDIO_OUTPUTS_DIR,
+          slides,
+          themeColor,
+          customTemplates,
+          coverData: rawCover
+            ? {
+                title,
+                org: String(rawCover.organization || rawCover.org || ''),
+                presenter: String(rawCover.presenter || ''),
+                subtitle: String(rawCover.subtitle || ''),
+                date: String(rawCover.date || ''),
+                logo: String(rawCover.logo || ''),
+              }
+            : null,
+          uploadedTemplateId: hasUploadedTpl ? uploadedTemplateId : undefined,
+          contentSlideIndex:
+            body.template_content_slide_idx !== undefined ? Number(body.template_content_slide_idx) : -1,
+          htmlTheme: parsed.htmlTheme,
+          preserveHtmlTheme,
+          filenamePrefix: title,
+        });
+      }
 
       const elapsed = Math.max(20, Date.now() - t0);
       const metrics = buildPipelineMetrics({
@@ -1635,11 +1753,88 @@ async function startServer() {
         success: true,
         filename: built.filename,
         download_url: `/api/pptx/download/${encodeURIComponent(built.filename)}`,
+        pdf_filename: pdfBuilt?.filename || null,
+        pdf_download_url: pdfBuilt ? `/api/pptx/download/${encodeURIComponent(pdfBuilt.filename)}` : null,
         slides,
         num_slides: slides.length,
         theme_applied: built.themeName,
         applied_design: matchedTpl || { id: themeColor, name: built.themeName, layout: built.layout },
         pipeline_metrics: metrics,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // تصدير الشرائح بهيئة عرض PowerPoint داخل ملف PDF (16:9 شرائح)
+  app.post('/api/pptx/slides_to_pdf', async (req, res) => {
+    const body = req.body || {};
+    try {
+      let slides: SlideItem[] = Array.isArray(body.slides) ? body.slides : [];
+      let parsedHtmlTheme: any = body.html_theme || null;
+      let title = String(body.title || '').trim();
+      const rawHtml = String(body.html || '').trim();
+      const rawText = String(body.text || '').trim();
+
+      if (rawHtml && !slides.length) {
+        const parsed = parseHtmlToSlides(rawHtml, title || undefined);
+        slides = parsed.slides;
+        parsedHtmlTheme = parsedHtmlTheme || parsed.htmlTheme;
+        if (!title) title = parsed.title;
+      } else if (rawText && !slides.length) {
+        const gen = await generateSlidesStructure({
+          text: rawText,
+          numSlides: Number(body.num_slides) || 7,
+          ptype: String(body.ptype || 'educational'),
+          titleOverride: title || undefined,
+        });
+        slides = gen.slides;
+      }
+
+      if (!slides.length) {
+        res.status(400).json({ error: 'لا توجد شرائح متاحة لتصديرها إلى PDF.' });
+        return;
+      }
+
+      const themeColor = String(body.canva_template_id || body.theme_color || 'blue');
+      const preserveHtmlTheme = Boolean(body.preserve_html_theme || themeColor === 'html_native');
+      const customTemplates = getAllStudioCanvaTemplates(body.canva_template_data);
+      const uploadedTemplateId = String(body.uploaded_template_id || '').trim();
+      const hasUploadedTpl = uploadedTemplateId && getUploadedPptxTemplate(uploadedTemplateId);
+      const rawCover = body.cover_data && typeof body.cover_data === 'object' ? body.cover_data : null;
+
+      const pdfBuilt = await buildSlidePdfFile({
+        outputDir: STUDIO_OUTPUTS_DIR,
+        slides,
+        themeColor,
+        customTemplates,
+        coverData: rawCover
+          ? {
+              title: title || String(rawCover.title || ''),
+              org: String(rawCover.organization || rawCover.org || ''),
+              presenter: String(rawCover.presenter || ''),
+              subtitle: String(rawCover.subtitle || ''),
+              date: String(rawCover.date || ''),
+              logo: String(rawCover.logo || ''),
+            }
+          : null,
+        uploadedTemplateId: hasUploadedTpl ? uploadedTemplateId : undefined,
+        contentSlideIndex:
+          body.template_content_slide_idx !== undefined ? Number(body.template_content_slide_idx) : -1,
+        htmlTheme: parsedHtmlTheme,
+        preserveHtmlTheme,
+        filenamePrefix: title || slides[0]?.title || 'عرض_تقديمي',
+      });
+
+      res.json({
+        success: true,
+        filename: pdfBuilt.filename,
+        download_url: `/api/pptx/download/${encodeURIComponent(pdfBuilt.filename)}`,
+        num_pages: pdfBuilt.numPages,
+        num_slides: pdfBuilt.numPages,
+        slides,
+        theme_applied: pdfBuilt.themeName,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1900,28 +2095,55 @@ async function startServer() {
       ...(Array.isArray(body.template_images) ? body.template_images : []),
     ];
 
-    const built = await buildPptxFile({
-      outputDir: STUDIO_OUTPUTS_DIR,
-      slides,
-      themeColor: templateId,
-      customTemplates,
-      coverData: rawCover
-        ? {
-            org: String(rawCover.organization || rawCover.org || ''),
-            presenter: String(rawCover.presenter || ''),
-            subtitle: String(rawCover.subtitle || ''),
-            date: String(rawCover.date || ''),
-            logo: String(rawCover.logo || ''),
-          }
-        : null,
-      templateImages: allImgs,
-      fontName: String(body.font_name || ''),
-      bodyFontSize: Number(body.body_font_size || 22) || 22,
-      filenamePrefix: title,
-      layoutOverride: tpl?.layout,
-      htmlTheme: parsedHtmlTheme,
-      preserveHtmlTheme: Boolean(body.preserve_html_theme || templateId === 'html_native'),
-    });
+    const uploadedTemplateId = String(body.uploaded_template_id || '').trim();
+    const hasUploadedTpl = uploadedTemplateId && getUploadedPptxTemplate(uploadedTemplateId);
+    const built = hasUploadedTpl
+      ? await buildPptxFromUploadedTemplate({
+          templateId: uploadedTemplateId,
+          outputDir: STUDIO_OUTPUTS_DIR,
+          slides,
+          coverData: rawCover
+            ? {
+                title,
+                org: String(rawCover.organization || rawCover.org || ''),
+                presenter: String(rawCover.presenter || ''),
+                subtitle: String(rawCover.subtitle || ''),
+                date: String(rawCover.date || ''),
+                logo: String(rawCover.logo || ''),
+              }
+            : null,
+          templateImages: allImgs,
+          fontName: String(body.font_name || ''),
+          bodyFontSize: Number(body.body_font_size || 22) || 22,
+          filenamePrefix: title,
+          clearTemplateContent: body.clear_template_content !== false,
+          contentSlideIndex:
+            body.template_content_slide_idx !== undefined
+              ? Number(body.template_content_slide_idx)
+              : -1,
+        })
+      : await buildPptxFile({
+          outputDir: STUDIO_OUTPUTS_DIR,
+          slides,
+          themeColor: templateId,
+          customTemplates,
+          coverData: rawCover
+            ? {
+                org: String(rawCover.organization || rawCover.org || ''),
+                presenter: String(rawCover.presenter || ''),
+                subtitle: String(rawCover.subtitle || ''),
+                date: String(rawCover.date || ''),
+                logo: String(rawCover.logo || ''),
+              }
+            : null,
+          templateImages: allImgs,
+          fontName: String(body.font_name || ''),
+          bodyFontSize: Number(body.body_font_size || 22) || 22,
+          filenamePrefix: title,
+          layoutOverride: tpl?.layout,
+          htmlTheme: parsedHtmlTheme,
+          preserveHtmlTheme: Boolean(body.preserve_html_theme || templateId === 'html_native'),
+        });
 
     const elapsed = Math.max(30, Date.now() - t0);
     const wordCount = slides.map((s) => `${s.title} ${(s.bullets || []).join(' ')}`).join(' ').split(/\s+/).length;

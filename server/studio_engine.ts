@@ -21,7 +21,9 @@ import {
 import * as XLSX from 'xlsx';
 import JSZip from 'jszip';
 import * as cheerio from 'cheerio';
-import { extractText } from 'unpdf';
+import { extractText, getDocumentProxy } from 'unpdf';
+import { createCanvas, GlobalFonts, loadImage } from '@napi-rs/canvas';
+import { PDFDocument } from 'pdf-lib';
 import { GoogleGenAI } from '@google/genai';
 
 const execFileAsync = promisify(execFile);
@@ -575,17 +577,26 @@ ${cleanText.slice(0, 12000)}`;
     }
   }
 
-  // Smart local Arabic structuring
-  const lines = cleanText
+  // Smart local Arabic/English structuring (handles both multi-line & long paragraph inputs)
+  let lines = cleanText
     .split(/\r?\n+/)
     .map((l) => l.trim())
     .filter(Boolean);
+  if (lines.length <= 2 && cleanText.length > 140) {
+    const sentences = cleanText
+      .split(/(?<=[.،؛!?\n])\s+|\s*[-•●▪]\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 3);
+    if (sentences.length > 2) {
+      lines = sentences;
+    }
+  }
   const firstTitle = params.titleOverride || (lines[0] ? lines[0].slice(0, 75) : 'عرض تقديمي احترافي');
   const contentLines = params.titleOverride ? lines : lines.slice(1);
   const slides: SlideItem[] = [
     {
       title: firstTitle,
-      bullets: contentLines.slice(0, 3).length ? contentLines.slice(0, 3) : ['نظرة عامة على العرض التقديمي', 'المحاور والأهداف الرئيسية'],
+      bullets: contentLines.slice(0, 3).length ? contentLines.slice(0, 3).map((b) => b.slice(0, 110)) : ['نظرة عامة على العرض التقديمي', 'المحاور والأهداف الرئيسية'],
       slide_type: 'title',
     },
   ];
@@ -595,11 +606,11 @@ ${cleanText.slice(0, 12000)}`;
     const chunkSize = Math.max(1, Math.ceil(contentLines.length / remainingSlots));
     for (let i = 0; i < contentLines.length && slides.length < targetCount - 1; i += chunkSize) {
       const chunk = contentLines.slice(i, i + chunkSize);
-      const slideTitle = chunk[0].length <= 55 ? chunk[0] : `المحور ${slides.length}`;
-      const bullets = chunk.length > 1 ? chunk.slice(1, 6) : chunk;
+      const slideTitle = chunk[0].length <= 58 ? chunk[0] : `المحور ${slides.length}`;
+      const bullets = chunk.length > 1 ? chunk.slice(1, 7) : chunk;
       slides.push({
         title: slideTitle,
-        bullets: bullets.map((b) => b.slice(0, 140)),
+        bullets: bullets.map((b) => b.slice(0, 150)),
         slide_type: 'content',
       });
     }
@@ -1902,7 +1913,7 @@ export function parseHtmlToSlides(html: string, titleOverride?: string): {
     'عرض تقديمي احترافي';
   const htmlTheme = extractHtmlNativeTheme($, docTitleHint);
 
-  $('script, style, noscript, template, iframe').remove();
+  $('script, style, noscript, template, iframe, svg').remove();
 
   const cleanTxt = (s: string) => s.replace(/\s+/g, ' ').trim();
   const docTitle = docTitleHint;
@@ -3169,3 +3180,1562 @@ export async function startHtmlToVideoRender(params: {
 
   return jobId;
 }
+
+/* ============================================================================
+ * محرك رفع وتفريغ وحقن قوالب PowerPoint (.pptx) المحلية المباشر (OOXML)
+ * ============================================================================ */
+
+export interface UploadedPdfTextBox {
+  x: number; // fraction 0..1 of slide width
+  y: number; // fraction 0..1 of slide height
+  w: number;
+  h: number;
+}
+
+export interface UploadedPptxSlideSummary {
+  index: number;
+  slide_number: number;
+  path: string;
+  title_preview: string;
+  text_shapes_count: number;
+  pic_count: number;
+  graphic_count: number;
+  has_title_ph: boolean;
+  has_body_ph: boolean;
+  role: 'cover' | 'content' | 'closing';
+  title_box?: UploadedPdfTextBox;
+  body_box?: UploadedPdfTextBox;
+  title_color?: string;
+  body_color?: string;
+  clean_bg_path?: string;
+}
+
+export interface UploadedPptxTemplateMeta {
+  template_id: string;
+  name: string;
+  filename: string;
+  source_type?: 'pptx' | 'pdf';
+  clean_pages_dir?: string;
+  slide_count: number;
+  width_emu: number;
+  height_emu: number;
+  width_in: number;
+  height_in: number;
+  aspect_ratio: string;
+  colors: string[];
+  fonts: string[];
+  slides_summary: UploadedPptxSlideSummary[];
+  recommended_content_slide_index: number;
+  created_at: string;
+}
+
+const UPLOADED_PPTX_CACHE_DIR = path.join(process.cwd(), 'data', 'uploaded_pptx_templates');
+const uploadedPptxMemoryCache = new Map<string, { meta: UploadedPptxTemplateMeta; buffer: Buffer }>();
+
+function xmlEsc(str: string): string {
+  return String(str ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function getOrderedTemplateSlidePaths(
+  zip: JSZip,
+  presXml: string,
+  presRelsXml: string
+): string[] {
+  const relMap = new Map<string, string>();
+  if (presRelsXml) {
+    const $rels = cheerio.load(presRelsXml, { xml: true });
+    $rels('Relationship').each((_i, el) => {
+      const id = $rels(el).attr('Id') || '';
+      const target = $rels(el).attr('Target') || '';
+      if (id && target) {
+        const cleanTarget = target.replace(/^\/+/, '');
+        relMap.set(id, cleanTarget.startsWith('ppt/') ? cleanTarget : `ppt/${cleanTarget}`);
+      }
+    });
+  }
+
+  const ordered: string[] = [];
+  if (presXml) {
+    const $pres = cheerio.load(presXml, { xml: true });
+    $pres('p\\:sldId, sldId').each((_i, el) => {
+      const rid = $pres(el).attr('r:id') || $pres(el).attr('id') || '';
+      const mapped = relMap.get(rid);
+      if (mapped && zip.files[mapped] && !ordered.includes(mapped)) {
+        ordered.push(mapped);
+      }
+    });
+  }
+
+  if (ordered.length > 0) return ordered;
+
+  return Object.keys(zip.files)
+    .filter((k) => /^ppt\/slides\/slide\d+\.xml$/.test(k))
+    .sort((a, b) => Number(a.match(/\d+/)?.[0] || 0) - Number(b.match(/\d+/)?.[0] || 0));
+}
+
+let _studioCanvasFontsRegistered = false;
+function registerStudioCanvasFonts(): void {
+  if (_studioCanvasFontsRegistered) return;
+  _studioCanvasFontsRegistered = true;
+  const fontCandidates: Array<[string, string]> = [
+    ['/usr/share/fonts/truetype/noto/NotoKufiArabic-Regular.ttf', 'Noto Kufi Arabic'],
+    ['/usr/share/fonts/truetype/noto/NotoKufiArabic-Bold.ttf', 'Noto Kufi Arabic Bold'],
+    ['/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf', 'Noto Sans Arabic Bold'],
+    ['/usr/share/fonts/truetype/noto/NotoNaskhArabic-Bold.ttf', 'Noto Naskh Arabic Bold'],
+    ['/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf', 'DejaVu Sans'],
+    ['/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf', 'DejaVu Sans Bold'],
+  ];
+  for (const [fpath, alias] of fontCandidates) {
+    try {
+      if (fs.existsSync(fpath)) GlobalFonts.registerFromPath(fpath, alias);
+    } catch {
+      // ignore missing individual font
+    }
+  }
+}
+
+function clamp01(v: number, lo = 0.03, hi = 0.97): number {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+function hexLuma(hex: string): number {
+  const clean = String(hex || '').replace('#', '');
+  if (clean.length !== 6) return 128;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return 0.299 * r + 0.587 * g + 0.114 * b;
+}
+
+function sampleRegionVisuals(
+  ctx: ReturnType<ReturnType<typeof createCanvas>['getContext']>,
+  imgW: number,
+  imgH: number,
+  box: UploadedPdfTextBox
+): { luma: number; dominantAccent: string | null } {
+  const rx = Math.max(0, Math.min(imgW - 1, Math.round(box.x * imgW)));
+  const ry = Math.max(0, Math.min(imgH - 1, Math.round(box.y * imgH)));
+  const rw = Math.max(8, Math.min(imgW - rx, Math.round(box.w * imgW)));
+  const rh = Math.max(8, Math.min(imgH - ry, Math.round(box.h * imgH)));
+  const data = ctx.getImageData(rx, ry, rw, rh).data;
+  let sumLuma = 0;
+  let count = 0;
+  const step = Math.max(4, Math.floor((rw * rh) / 900)) * 4;
+  for (let i = 0; i < data.length; i += step) {
+    const r = data[i];
+    const g = data[i + 1];
+    const b = data[i + 2];
+    sumLuma += 0.299 * r + 0.587 * g + 0.114 * b;
+    count++;
+  }
+  const luma = count ? sumLuma / count : 240;
+
+  // Sample outer palette color quickly from top/bottom ribbons
+  const full = ctx.getImageData(0, 0, imgW, imgH).data;
+  const colorCounts = new Map<string, number>();
+  const fStep = Math.max(16, Math.floor((imgW * imgH) / 1400)) * 4;
+  for (let i = 0; i < full.length; i += fStep) {
+    const r = full[i];
+    const g = full[i + 1];
+    const b = full[i + 2];
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    const sat = maxC === 0 ? 0 : (maxC - minC) / maxC;
+    if (sat < 0.25) continue; // skip grays/whites/blacks
+    if (r > 240 && g > 240 && b > 240) continue;
+    const qr = Math.round(r / 16) * 16;
+    const qg = Math.round(g / 16) * 16;
+    const qb = Math.round(b / 16) * 16;
+    const hex = `#${[qr, qg, qb].map((n) => Math.min(255, n).toString(16).padStart(2, '0')).join('').toUpperCase()}`;
+    colorCounts.set(hex, (colorCounts.get(hex) || 0) + 1);
+  }
+  let dominantAccent: string | null = null;
+  let bestC = 0;
+  for (const [hex, cnt] of colorCounts.entries()) {
+    if (cnt > bestC) {
+      bestC = cnt;
+      dominantAccent = hex;
+    }
+  }
+  return { luma, dominantAccent };
+}
+
+export async function inspectUploadedPdfAsPptxTemplate(
+  fileBuffer: Buffer,
+  originalName: string
+): Promise<UploadedPptxTemplateMeta> {
+  registerStudioCanvasFonts();
+  const baseName = path.basename(originalName || 'template.pdf', path.extname(originalName || '.pdf')).trim() || 'قالب_PDF';
+  const templateId = `tpl_pptx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+  const cleanDir = path.join(UPLOADED_PPTX_CACHE_DIR, `${templateId}_pages`);
+  fs.mkdirSync(cleanDir, { recursive: true });
+  const tmpPdfPath = path.join(cleanDir, '_source.pdf');
+  fs.writeFileSync(tmpPdfPath, fileBuffer);
+
+  let doc: Awaited<ReturnType<typeof getDocumentProxy>>;
+  try {
+    doc = await getDocumentProxy(new Uint8Array(fileBuffer));
+  } catch {
+    throw new Error('تعذرت قراءة ملف PDF — تأكد أن الملف صالح وغير محمي بكلمة مرور.');
+  }
+
+  const totalPages = Math.min(30, Math.max(1, doc.numPages || 1));
+  const p1 = await doc.getPage(1);
+  const vp1 = p1.getViewport({ scale: 1 });
+  const ptW = Math.max(200, vp1.width || 960);
+  const ptH = Math.max(150, vp1.height || 540);
+  const ratio = ptW / Math.max(1, ptH);
+  const widthIn = Math.abs(ratio - 16 / 9) < 0.15 ? 13.333 : Math.abs(ratio - 4 / 3) < 0.15 ? 10 : Math.min(14, Math.max(8, Math.round((ptW / 72) * 100) / 100));
+  const heightIn = Math.round((widthIn / ratio) * 100) / 100;
+  const widthEmu = Math.round(widthIn * 914400);
+  const heightEmu = Math.round(heightIn * 914400);
+  const aspectRatio = Math.abs(ratio - 16 / 9) < 0.15 ? '16:9' : Math.abs(ratio - 4 / 3) < 0.15 ? '4:3' : `${widthIn}x${heightIn}`;
+
+  // Analyze text positions per page BEFORE stripping text
+  interface PageAnalysis {
+    titlePreview: string;
+    titleBox: UploadedPdfTextBox;
+    bodyBox: UploadedPdfTextBox;
+    textCount: number;
+  }
+  const pageAnalyses: PageAnalysis[] = [];
+  for (let pNum = 1; pNum <= totalPages; pNum++) {
+    const pg = pNum === 1 ? p1 : await doc.getPage(pNum);
+    const vp = pg.getViewport({ scale: 1 });
+    const pw = Math.max(1, vp.width);
+    const ph = Math.max(1, vp.height);
+    const tc = await pg.getTextContent();
+    const items = (tc.items as any[])
+      .map((it) => {
+        const str = String(it.str || '').trim();
+        if (!str || /^[\d٠-٩]{1,2}$/.test(str)) return null; // ignore tiny slide page numbers
+        const tr = Array.isArray(it.transform) ? it.transform : [16, 0, 0, 16, 0, 0];
+        const fontH = Math.max(8, Math.hypot(Number(tr[2] || 0), Number(tr[3] || 0)) || Number(tr[0] || 14));
+        const x0 = Number(tr[4] || 0);
+        const w = Math.max(6, Number(it.width || fontH * str.length * 0.45));
+        const yTop = ph - Number(tr[5] || 0) - fontH;
+        return { str, fontH, x: x0 / pw, y: yTop / ph, x2: (x0 + w) / pw, y2: (yTop + fontH * 1.35) / ph };
+      })
+      .filter((x): x is NonNullable<typeof x> => Boolean(x));
+
+    const maxFont = items.reduce((mx, it) => Math.max(mx, it.fontH), 0);
+    const titleThreshold = Math.max(18, maxFont * 0.72);
+    const titleItems = items.filter((it) => it.fontH >= titleThreshold && it.y < 0.55);
+    const bodyItems = items.filter((it) => !titleItems.includes(it) && it.y > 0.14 && it.y < 0.94);
+
+    let titleBox: UploadedPdfTextBox =
+      pNum === 1
+        ? { x: 0.12, y: 0.12, w: 0.76, h: 0.22 }
+        : { x: 0.08, y: 0.05, w: 0.84, h: 0.14 };
+    if (titleItems.length > 0) {
+      const tx1 = clamp01(Math.min(...titleItems.map((i) => i.x)) - 0.03, 0.04, 0.7);
+      const ty1 = clamp01(Math.min(...titleItems.map((i) => i.y)) - 0.02, 0.03, 0.55);
+      const tx2 = clamp01(Math.max(...titleItems.map((i) => i.x2)) + 0.03, tx1 + 0.3, 0.96);
+      const ty2 = clamp01(Math.max(...titleItems.map((i) => i.y2)) + 0.02, ty1 + 0.1, 0.6);
+      // Expand horizontally if layout looks full-width
+      const spansHalf = tx1 > 0.46;
+      titleBox = {
+        x: spansHalf ? Math.max(0.51, tx1 - 0.04) : Math.min(tx1, 0.12),
+        y: ty1,
+        w: spansHalf ? Math.min(0.45, 0.96 - Math.max(0.51, tx1 - 0.04)) : Math.max(0.76, tx2 - Math.min(tx1, 0.12)),
+        h: Math.max(0.12, Math.min(0.26, ty2 - ty1 + 0.02)),
+      };
+    }
+
+    let bodyBox: UploadedPdfTextBox =
+      pNum === 1
+        ? { x: 0.2, y: 0.43, w: 0.6, h: 0.42 }
+        : { x: 0.08, y: clamp01(titleBox.y + titleBox.h + 0.03, 0.18, 0.4), w: 0.84, h: 0.68 };
+    if (bodyItems.length > 0) {
+      const bx1 = clamp01(Math.min(...bodyItems.map((i) => i.x)) - 0.02, 0.04, 0.7);
+      const by1 = clamp01(Math.min(...bodyItems.map((i) => i.y)) - 0.02, 0.18, 0.75);
+      const bx2 = clamp01(Math.max(...bodyItems.map((i) => i.x2)) + 0.02, bx1 + 0.25, 0.96);
+      const by2 = clamp01(Math.max(...bodyItems.map((i) => i.y2)) + 0.04, by1 + 0.22, 0.92);
+      const isRightHalfOnly = bx1 >= 0.46;
+      const isRightTwoThirds = !isRightHalfOnly && bx1 >= 0.28 && bx2 > 0.8;
+      const finalX = isRightHalfOnly ? 0.52 : isRightTwoThirds ? 0.34 : 0.07;
+      const finalW = isRightHalfOnly ? 0.43 : isRightTwoThirds ? 0.6 : 0.86;
+      const finalY = Math.max(pNum === 1 ? 0.4 : titleBox.y + titleBox.h + 0.03, Math.min(by1, pNum === 1 ? 0.45 : 0.24));
+      const finalH = Math.max(0.32, Math.min(0.92 - finalY, Math.max(0.58, by2 - finalY)));
+      bodyBox = { x: finalX, y: finalY, w: finalW, h: finalH };
+    }
+
+    const previewRaw = (titleItems.length ? titleItems : items.slice(0, 6))
+      .map((x) => x.str)
+      .join(' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    pageAnalyses.push({
+      titlePreview: previewRaw.slice(0, 60) || `صفحة ${pNum}`,
+      titleBox,
+      bodyBox,
+      textCount: items.length,
+    });
+  }
+
+  // Render clean text-free background PNGs via Ghostscript -dFILTERTEXT
+  const targetDpi = Math.max(88, Math.min(144, Math.round(1440 / Math.max(4, ptW / 72))));
+  await execFileAsync('gs', [
+    '-dSAFER',
+    '-dBATCH',
+    '-dNOPAUSE',
+    '-dFILTERTEXT',
+    '-sDEVICE=png16m',
+    `-r${targetDpi}`,
+    '-dFirstPage=1',
+    `-dLastPage=${totalPages}`,
+    `-sOutputFile=${path.join(cleanDir, 'page_%03d.png')}`,
+    tmpPdfPath,
+  ]);
+  try { fs.unlinkSync(tmpPdfPath); } catch {}
+
+  const colorsSet = new Set<string>();
+  const slidesSummary: UploadedPptxSlideSummary[] = [];
+
+  // Build authentic editable PPTX from the cleaned PDF background PNGs
+  const pptx = new PptxGenJS();
+  pptx.defineLayout({ name: 'UPLOADED_PDF_LAYOUT', width: widthIn, height: heightIn });
+  pptx.layout = 'UPLOADED_PDF_LAYOUT';
+  pptx.rtlMode = true;
+
+  for (let idx = 0; idx < totalPages; idx++) {
+    const pngName = `page_${String(idx + 1).padStart(3, '0')}.png`;
+    const pngPath = path.join(cleanDir, pngName);
+    const pa = pageAnalyses[idx];
+
+    let titleColor = idx === 0 ? 'FACC15' : '0F766E';
+    let bodyColor = '0F172A';
+
+    if (fs.existsSync(pngPath)) {
+      const img = await loadImage(pngPath);
+      const cvs = createCanvas(img.width, img.height);
+      const ctx = cvs.getContext('2d');
+      ctx.drawImage(img, 0, 0);
+
+      const titleSample = sampleRegionVisuals(ctx, img.width, img.height, pa.titleBox);
+      const bodySample = sampleRegionVisuals(ctx, img.width, img.height, pa.bodyBox);
+      if (titleSample.dominantAccent && colorsSet.size < 6) {
+        colorsSet.add(titleSample.dominantAccent);
+      }
+      if (bodySample.dominantAccent && colorsSet.size < 6) {
+        colorsSet.add(bodySample.dominantAccent);
+      }
+
+      const darkAccents = Array.from(colorsSet).filter((hx) => hexLuma(hx) < 145);
+      const accentPrimary = (darkAccents[0] || '#0F766E').replace('#', '');
+      titleColor = titleSample.luma < 130 ? (idx === 0 ? 'FACC15' : 'FFFFFF') : (idx === 0 ? '0F172A' : accentPrimary);
+      bodyColor = bodySample.luma < 130 ? 'FFFFFF' : '0F172A';
+    }
+
+    const slide = pptx.addSlide();
+    if (fs.existsSync(pngPath)) {
+      slide.addImage({
+        path: pngPath,
+        x: 0,
+        y: 0,
+        w: widthIn,
+        h: heightIn,
+      });
+    }
+
+    slide.addText(pa.titlePreview || `عنوان الشريحة ${idx + 1}`, {
+      x: Math.round(pa.titleBox.x * widthIn * 100) / 100,
+      y: Math.round(pa.titleBox.y * heightIn * 100) / 100,
+      w: Math.round(pa.titleBox.w * widthIn * 100) / 100,
+      h: Math.round(pa.titleBox.h * heightIn * 100) / 100,
+      fontFace: 'Cairo',
+      fontSize: idx === 0 ? 30 : 24,
+      bold: true,
+      color: titleColor,
+      align: idx === 0 ? 'center' : 'right',
+      valign: 'middle',
+      rtlMode: true,
+    });
+
+    slide.addText(`محتوى الشريحة ${idx + 1}`, {
+      x: Math.round(pa.bodyBox.x * widthIn * 100) / 100,
+      y: Math.round(pa.bodyBox.y * heightIn * 100) / 100,
+      w: Math.round(pa.bodyBox.w * widthIn * 100) / 100,
+      h: Math.round(pa.bodyBox.h * heightIn * 100) / 100,
+      fontFace: 'Cairo',
+      fontSize: 16,
+      color: bodyColor,
+      align: idx === 0 ? 'center' : 'right',
+      valign: 'top',
+      rtlMode: true,
+    });
+
+    let role: 'cover' | 'content' | 'closing' = 'content';
+    if (idx === 0) {
+      role = 'cover';
+    } else if (
+      idx === totalPages - 1 &&
+      totalPages >= 3 &&
+      (/شكر|ختام|تواصل|انته|thank|end|contact/i.test(pa.titlePreview) || pa.textCount <= 3)
+    ) {
+      role = 'closing';
+    }
+
+    slidesSummary.push({
+      index: idx,
+      slide_number: idx + 1,
+      path: `ppt/slides/slide${idx + 1}.xml`,
+      title_preview: pa.titlePreview,
+      text_shapes_count: 2,
+      pic_count: 1,
+      graphic_count: 0,
+      has_title_ph: true,
+      has_body_ph: true,
+      role,
+      title_box: pa.titleBox,
+      body_box: pa.bodyBox,
+      title_color: `#${titleColor}`,
+      body_color: `#${bodyColor}`,
+      clean_bg_path: pngPath,
+    });
+  }
+
+  // Pick best full-width clean content page as recommended template slide (prefer wide clean page like page 2 over right-only split pages)
+  let recIdx = totalPages > 1 ? 1 : 0;
+  let bestScore = -999;
+  for (let i = 1; i < slidesSummary.length; i++) {
+    const s = slidesSummary[i];
+    if (s.role === 'closing' && slidesSummary.length > 2) continue;
+    let sc = (s.body_box?.w || 0.5) * 10;
+    if ((s.body_box?.h || 0.4) > 0.55) sc += 3;
+    if (sc > bestScore) {
+      bestScore = sc;
+      recIdx = i;
+    }
+  }
+
+  const pptxBuf = (await pptx.write({ outputType: 'nodebuffer' })) as Buffer;
+  const rawPalette = colorsSet.size ? Array.from(colorsSet) : ['#1E3A8A', '#0F766E', '#F59E0B'];
+  const darkFirst = rawPalette.filter((hx) => hexLuma(hx) < 145);
+  const brightRest = rawPalette.filter((hx) => hexLuma(hx) >= 145);
+  const palette = [...darkFirst, ...brightRest].slice(0, 6);
+  if (!darkFirst.length) palette.unshift('#1E3A8A');
+
+  const meta: UploadedPptxTemplateMeta = {
+    template_id: templateId,
+    name: baseName,
+    filename: originalName || `${baseName}.pdf`,
+    source_type: 'pdf',
+    clean_pages_dir: cleanDir,
+    slide_count: totalPages,
+    width_emu: widthEmu,
+    height_emu: heightEmu,
+    width_in: widthIn,
+    height_in: heightIn,
+    aspect_ratio: aspectRatio,
+    colors: palette,
+    fonts: ['Cairo'],
+    slides_summary: slidesSummary,
+    recommended_content_slide_index: recIdx,
+    created_at: new Date().toISOString(),
+  };
+
+  fs.writeFileSync(path.join(UPLOADED_PPTX_CACHE_DIR, `${templateId}.pptx`), pptxBuf);
+  fs.writeFileSync(path.join(UPLOADED_PPTX_CACHE_DIR, `${templateId}.json`), JSON.stringify(meta, null, 2), 'utf-8');
+  uploadedPptxMemoryCache.set(templateId, { meta, buffer: pptxBuf });
+
+  return meta;
+}
+
+export async function inspectUploadedPptxTemplate(
+  fileBuffer: Buffer,
+  originalName: string
+): Promise<UploadedPptxTemplateMeta> {
+  const isPdf =
+    fileBuffer.slice(0, 5).toString('ascii') === '%PDF-' ||
+    /\.pdf$/i.test(originalName || '');
+  if (isPdf) {
+    return inspectUploadedPdfAsPptxTemplate(fileBuffer, originalName);
+  }
+
+  let zip: JSZip;
+  try {
+    zip = await JSZip.loadAsync(fileBuffer);
+  } catch {
+    throw new Error('تعذرت قراءة الملف — تأكد أن الملف بصيغة PowerPoint (.pptx) أو PDF (.pdf) صالحة وغير تالفة.');
+  }
+
+  const presFile = zip.files['ppt/presentation.xml'];
+  if (!presFile) {
+    throw new Error('الملف المرفوع لا يحتوي على بنية عرض تقديمي صالحة (ppt/presentation.xml مفقود).');
+  }
+
+  const presXml = await presFile.async('string');
+  const presRelsXml = zip.files['ppt/_rels/presentation.xml.rels']
+    ? await zip.files['ppt/_rels/presentation.xml.rels'].async('string')
+    : '';
+
+  const $pres = cheerio.load(presXml, { xml: true });
+  const sldSzEl = $pres('p\\:sldSz, sldSz').first();
+  const widthEmu = Number(sldSzEl.attr('cx')) || 12192000;
+  const heightEmu = Number(sldSzEl.attr('cy')) || 6858000;
+  const widthIn = Math.round((widthEmu / 914400) * 100) / 100;
+  const heightIn = Math.round((heightEmu / 914400) * 100) / 100;
+  const ratio = widthIn / Math.max(0.1, heightIn);
+  const aspectRatio = Math.abs(ratio - 16 / 9) < 0.15 ? '16:9' : Math.abs(ratio - 4 / 3) < 0.15 ? '4:3' : `${widthIn}x${heightIn}`;
+
+  const colorsSet = new Set<string>();
+  const fontsSet = new Set<string>();
+
+  const themeFile = zip.files['ppt/theme/theme1.xml'];
+  if (themeFile) {
+    const themeXml = await themeFile.async('string');
+    const $theme = cheerio.load(themeXml, { xml: true });
+    $theme('a\\:srgbClr, srgbClr').each((_i, el) => {
+      const v = ($theme(el).attr('val') || '').trim();
+      if (/^[0-9A-Fa-f]{6}$/.test(v) && v.toUpperCase() !== 'FFFFFF' && v.toUpperCase() !== '000000') {
+        colorsSet.add(`#${v.toUpperCase()}`);
+      }
+    });
+    $theme('a\\:latin, a\\:cs, latin, cs').each((_i, el) => {
+      const tf = ($theme(el).attr('typeface') || '').trim();
+      if (tf && !tf.startsWith('+')) fontsSet.add(tf);
+    });
+  }
+
+  const slidePaths = getOrderedTemplateSlidePaths(zip, presXml, presRelsXml);
+  if (slidePaths.length === 0) {
+    throw new Error('لم يتم العثور على شرائح داخل ملف القالب المرفوع.');
+  }
+
+  const slidesSummary: UploadedPptxSlideSummary[] = [];
+  for (let idx = 0; idx < slidePaths.length; idx++) {
+    const sPath = slidePaths[idx];
+    const sXml = await zip.files[sPath].async('string');
+    const $s = cheerio.load(sXml, { xml: true });
+
+    $s('a\\:srgbClr, srgbClr').each((_i, el) => {
+      const v = ($s(el).attr('val') || '').trim();
+      if (/^[0-9A-Fa-f]{6}$/.test(v) && v.toUpperCase() !== 'FFFFFF' && v.toUpperCase() !== '000000') {
+        if (colorsSet.size < 8) colorsSet.add(`#${v.toUpperCase()}`);
+      }
+    });
+    $s('a\\:latin, a\\:cs, latin, cs').each((_i, el) => {
+      const tf = ($s(el).attr('typeface') || '').trim();
+      if (tf && !tf.startsWith('+') && fontsSet.size < 6) fontsSet.add(tf);
+    });
+
+    let titlePreview = '';
+    let textShapesCount = 0;
+    let hasTitlePh = false;
+    let hasBodyPh = false;
+
+    $s('p\\:spTree > p\\:sp, spTree > sp').each((_i, spEl) => {
+      const $sp = $s(spEl);
+      const phType = ($sp.find('p\\:ph, ph').first().attr('type') || '').toLowerCase();
+      if (phType === 'title' || phType === 'ctrtitle') hasTitlePh = true;
+      if (phType === 'body' || phType === 'obj' || phType === 'subtitle') hasBodyPh = true;
+
+      const txt = $sp.find('a\\:t, t').text().replace(/\s+/g, ' ').trim();
+      if (txt) {
+        textShapesCount++;
+        if (!titlePreview) titlePreview = txt.slice(0, 60);
+      }
+    });
+
+    if (!titlePreview) {
+      const anyTxt = $s('a\\:t, t').text().replace(/\s+/g, ' ').trim();
+      if (anyTxt) titlePreview = anyTxt.slice(0, 60);
+    }
+
+    const picCount = $s('p\\:pic, pic').length;
+    const graphicCount = $s('p\\:graphicFrame, graphicFrame').length;
+
+    let role: 'cover' | 'content' | 'closing' = 'content';
+    if (idx === 0) {
+      role = 'cover';
+    } else if (
+      idx === slidePaths.length - 1 &&
+      slidePaths.length >= 3 &&
+      /شكر|ختام|تواصل|انته|thank|end|contact/i.test(titlePreview)
+    ) {
+      role = 'closing';
+    }
+
+    slidesSummary.push({
+      index: idx,
+      slide_number: idx + 1,
+      path: sPath,
+      title_preview: titlePreview || `شريحة ${idx + 1}`,
+      text_shapes_count: textShapesCount,
+      pic_count: picCount,
+      graphic_count: graphicCount,
+      has_title_ph: hasTitlePh,
+      has_body_ph: hasBodyPh,
+      role,
+    });
+  }
+
+  let recIdx = slidePaths.length > 1 ? 1 : 0;
+  let bestScore = -999;
+  for (let i = 1; i < slidesSummary.length; i++) {
+    const s = slidesSummary[i];
+    if (s.role === 'closing' && slidesSummary.length > 2) continue;
+    let sc = 0;
+    if (s.has_title_ph) sc += 4;
+    if (s.has_body_ph) sc += 4;
+    if (s.text_shapes_count >= 2) sc += 3;
+    else if (s.text_shapes_count === 1) sc += 1;
+    sc -= s.graphic_count * 2;
+    if (sc > bestScore) {
+      bestScore = sc;
+      recIdx = i;
+    }
+  }
+
+  const baseName = path.basename(originalName || 'template.pptx', path.extname(originalName || '.pptx')).trim() || 'قالب_مرفوع';
+  const templateId = `tpl_pptx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+  const meta: UploadedPptxTemplateMeta = {
+    template_id: templateId,
+    name: baseName,
+    filename: originalName || `${baseName}.pptx`,
+    slide_count: slidePaths.length,
+    width_emu: widthEmu,
+    height_emu: heightEmu,
+    width_in: widthIn,
+    height_in: heightIn,
+    aspect_ratio: aspectRatio,
+    colors: colorsSet.size ? Array.from(colorsSet).slice(0, 6) : ['#1E3A8A', '#008B94', '#F59E0B'],
+    fonts: fontsSet.size ? Array.from(fontsSet) : ['Cairo'],
+    slides_summary: slidesSummary,
+    recommended_content_slide_index: recIdx,
+    created_at: new Date().toISOString(),
+  };
+
+  fs.mkdirSync(UPLOADED_PPTX_CACHE_DIR, { recursive: true });
+  fs.writeFileSync(path.join(UPLOADED_PPTX_CACHE_DIR, `${templateId}.pptx`), fileBuffer);
+  fs.writeFileSync(path.join(UPLOADED_PPTX_CACHE_DIR, `${templateId}.json`), JSON.stringify(meta, null, 2), 'utf-8');
+  uploadedPptxMemoryCache.set(templateId, { meta, buffer: fileBuffer });
+
+  return meta;
+}
+
+export function getUploadedPptxTemplate(
+  templateId: string
+): { meta: UploadedPptxTemplateMeta; buffer: Buffer } | null {
+  const cleanId = String(templateId || '').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!cleanId) return null;
+  const cached = uploadedPptxMemoryCache.get(cleanId);
+  if (cached) return cached;
+
+  const pptxPath = path.join(UPLOADED_PPTX_CACHE_DIR, `${cleanId}.pptx`);
+  const metaPath = path.join(UPLOADED_PPTX_CACHE_DIR, `${cleanId}.json`);
+  if (fs.existsSync(pptxPath) && fs.existsSync(metaPath)) {
+    try {
+      const buffer = fs.readFileSync(pptxPath);
+      const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as UploadedPptxTemplateMeta;
+      uploadedPptxMemoryCache.set(cleanId, { meta, buffer });
+      return { meta, buffer };
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+function pickShapeTextColorHex($: cheerio.CheerioAPI, $sp: cheerio.Cheerio<any>, fallbackHex: string): string {
+  const srgb = $sp.find('a\\:rPr a\\:solidFill a\\:srgbClr, rPr solidFill srgbClr, a\\:defRPr a\\:solidFill a\\:srgbClr').first().attr('val');
+  if (srgb && /^[0-9A-Fa-f]{6}$/.test(srgb)) return srgb.toUpperCase();
+  const shapeFill = $sp.find('> p\\:spPr > a\\:solidFill > a\\:srgbClr, > spPr > solidFill > srgbClr').first().attr('val');
+  if (shapeFill && /^[0-9A-Fa-f]{6}$/.test(shapeFill)) {
+    const r = parseInt(shapeFill.slice(0, 2), 16);
+    const g = parseInt(shapeFill.slice(2, 4), 16);
+    const b = parseInt(shapeFill.slice(4, 6), 16);
+    const luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+    return luma < 0.5 ? 'FFFFFF' : '0F172A';
+  }
+  return fallbackHex;
+}
+
+function buildRtlParagraphXml(opts: {
+  text: string;
+  fontSizePt: number;
+  fontFace: string;
+  colorHex: string;
+  bold?: boolean;
+  align?: 'r' | 'ctr' | 'l';
+  spaceAfterPts?: number;
+}): string {
+  const sz = Math.round(Math.max(9, Math.min(48, opts.fontSizePt)) * 100);
+  const bAttr = opts.bold ? ' b="1"' : '';
+  const align = opts.align || 'r';
+  const spc = opts.spaceAfterPts != null ? `<a:spcAft><a:spcPts val="${Math.round(opts.spaceAfterPts * 100)}"/></a:spcAft>` : '';
+  const ff = xmlEsc(opts.fontFace || 'Cairo');
+  const col = opts.colorHex.replace('#', '').toUpperCase();
+  return `<a:p><a:pPr algn="${align}" rtl="1">${spc}</a:pPr><a:r><a:rPr lang="ar-SA" sz="${sz}"${bAttr} dirty="0"><a:solidFill><a:srgbClr val="${col}"/></a:solidFill><a:latin typeface="${ff}"/><a:ea typeface="${ff}"/><a:cs typeface="${ff}"/></a:rPr><a:t>${xmlEsc(opts.text)}</a:t></a:r></a:p>`;
+}
+
+function buildInjectedTextShapeXml(opts: {
+  id: number;
+  name: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  paragraphsXml: string;
+  fillHex?: string;
+  borderHex?: string;
+}): string {
+  const fillXml = opts.fillHex
+    ? `<a:solidFill><a:srgbClr val="${opts.fillHex.replace('#', '')}"/></a:solidFill>`
+    : '<a:noFill/>';
+  const lineXml = opts.borderHex
+    ? `<a:ln w="12700"><a:solidFill><a:srgbClr val="${opts.borderHex.replace('#', '')}"/></a:solidFill></a:ln>`
+    : '<a:ln><a:noFill/></a:ln>';
+  return `<p:sp><p:nvSpPr><p:cNvPr id="${opts.id}" name="${xmlEsc(opts.name)}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="${Math.round(opts.x)}" y="${Math.round(opts.y)}"/><a:ext cx="${Math.round(opts.w)}" cy="${Math.round(opts.h)}"/></a:xfrm><a:prstGeom pr="roundRect"><a:avLst><a:gd name="adj" fmla="val 3000"/></a:avLst></a:prstGeom>${fillXml}${lineXml}</p:spPr><p:txBody><a:bodyPr wrap="square" rtlCol="1" lIns="91440" rIns="91440" tIns="68580" bIns="68580" anchor="t"/><a:lstStyle/>${opts.paragraphsXml}</p:txBody></p:sp>`;
+}
+
+function buildInjectedTableGraphicFrameXml(opts: {
+  id: number;
+  name: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  table: string[][];
+  headerBgHex: string;
+  fontFace: string;
+}): string {
+  const rows = opts.table.slice(0, 14);
+  const colCount = Math.max(1, ...rows.map((r) => r.length));
+  const colW = Math.max(457200, Math.floor(opts.w / colCount));
+  const rowH = Math.max(274320, Math.min(548640, Math.floor(opts.h / Math.max(1, rows.length))));
+  const hdrBg = opts.headerBgHex.replace('#', '').toUpperCase();
+  const ff = xmlEsc(opts.fontFace || 'Cairo');
+  const fontSz = rows.length > 8 ? 1000 : rows.length > 5 ? 1150 : 1300;
+
+  const gridCols = Array.from({ length: colCount }, () => `<a:gridCol w="${colW}"/>`).join('');
+  const rowsXml = rows
+    .map((row, rIdx) => {
+      const isHdr = rIdx === 0;
+      const cellBg = isHdr ? hdrBg : rIdx % 2 === 1 ? 'F8FAFC' : 'FFFFFF';
+      const cellFg = isHdr ? 'FFFFFF' : '0F172A';
+      const cellsXml = Array.from({ length: colCount }, (_v, cIdx) => {
+        const val = String(row[cIdx] ?? '').trim();
+        return `<a:tc><a:txBody><a:bodyPr wrap="square" rtlCol="1"/><a:lstStyle/><a:p><a:pPr algn="ctr" rtl="1"/><a:r><a:rPr lang="ar-SA" sz="${fontSz}"${isHdr ? ' b="1"' : ''} dirty="0"><a:solidFill><a:srgbClr val="${cellFg}"/></a:solidFill><a:latin typeface="${ff}"/><a:ea typeface="${ff}"/><a:cs typeface="${ff}"/></a:rPr><a:t>${xmlEsc(val)}</a:t></a:r></a:p></a:txBody><a:tcPr anchor="ctr" marL="54864" marR="54864" marT="36576" marB="36576"><a:lnL w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnL><a:lnR w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnR><a:lnT w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnT><a:lnB w="9525"><a:solidFill><a:srgbClr val="CBD5E1"/></a:solidFill></a:lnB><a:solidFill><a:srgbClr val="${cellBg}"/></a:solidFill></a:tcPr></a:tc>`;
+      }).join('');
+      return `<a:tr h="${rowH}">${cellsXml}</a:tr>`;
+    })
+    .join('');
+
+  return `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="${opts.id}" name="${xmlEsc(opts.name)}"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="${Math.round(opts.x)}" y="${Math.round(opts.y)}"/><a:ext cx="${Math.round(opts.w)}" cy="${Math.round(rowH * rows.length)}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" bandRow="1" rtl="1"/><a:tblGrid>${gridCols}</a:tblGrid>${rowsXml}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>`;
+}
+
+export async function buildPptxFromUploadedTemplate(params: {
+  templateId: string;
+  outputDir: string;
+  slides: SlideItem[];
+  coverData?: Record<string, string> | null;
+  templateImages?: string[];
+  fontName?: string;
+  bodyFontSize?: number;
+  filenamePrefix?: string;
+  clearTemplateContent?: boolean;
+  contentSlideIndex?: number;
+}): Promise<{ filename: string; filePath: string; themeName: string; layout: string }> {
+  const tplEntry = getUploadedPptxTemplate(params.templateId);
+  if (!tplEntry) {
+    throw new Error('لم يتم العثور على القالب المرفوع. يرجى إعادة رفع ملف القالب (.pptx) مرة أخرى.');
+  }
+
+  fs.mkdirSync(params.outputDir, { recursive: true });
+  const zip = await JSZip.loadAsync(tplEntry.buffer);
+
+  const presXml = await zip.files['ppt/presentation.xml'].async('string');
+  const presRelsXml = zip.files['ppt/_rels/presentation.xml.rels']
+    ? await zip.files['ppt/_rels/presentation.xml.rels'].async('string')
+    : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
+  const ctXml = zip.files['[Content_Types].xml']
+    ? await zip.files['[Content_Types].xml'].async('string')
+    : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>';
+
+  const sourceSlidePaths = getOrderedTemplateSlidePaths(zip, presXml, presRelsXml);
+  if (sourceSlidePaths.length === 0) {
+    throw new Error('القالب المرفوع لا يحتوي على أي شرائح قابلة للاستخدام.');
+  }
+
+  const sourceSlidesXml: string[] = [];
+  const sourceSlidesRels: string[] = [];
+  for (const sPath of sourceSlidePaths) {
+    sourceSlidesXml.push(await zip.files[sPath].async('string'));
+    const relsPath = sPath.replace('ppt/slides/', 'ppt/slides/_rels/') + '.rels';
+    sourceSlidesRels.push(
+      zip.files[relsPath]
+        ? await zip.files[relsPath].async('string')
+        : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>'
+    );
+  }
+
+  const meta = tplEntry.meta;
+  const cx = meta.width_emu || 12192000;
+  const cy = meta.height_emu || 6858000;
+  const primaryHex = (meta.colors[0] || '#1E3A8A').replace('#', '');
+  const fontFace = params.fontName && params.fontName !== 'auto' ? params.fontName : (meta.fonts[0] || 'Cairo');
+  const bodySize = Math.max(11, Math.min(30, params.bodyFontSize || 17));
+  const shouldClear = params.clearTemplateContent !== false;
+  const images = (params.templateImages || []).filter((img) => /^data:image\/(png|jpeg|jpg|webp|gif)/i.test(img));
+  const cover = params.coverData || {};
+
+  const targetSlides: SlideItem[] = params.slides.length
+    ? params.slides
+    : [{ title: params.filenamePrefix || meta.name, bullets: ['محتوى العرض التقديمي'], slide_type: 'title' }];
+
+  const contentPool = meta.slides_summary
+    .filter((s) => s.role !== 'cover' && s.role !== 'closing')
+    .map((s) => s.index);
+  if (contentPool.length === 0) {
+    for (let k = (sourceSlidePaths.length > 1 ? 1 : 0); k < sourceSlidePaths.length; k++) {
+      contentPool.push(k);
+    }
+  }
+  const closingIdx = meta.slides_summary.find((s) => s.role === 'closing')?.index ?? -1;
+
+  const pickSourceIdx = (targetIdx: number): number => {
+    const sl = targetSlides[targetIdx];
+    if (targetIdx === 0) return 0;
+    if (
+      targetIdx === targetSlides.length - 1 &&
+      closingIdx >= 0 &&
+      sl.slide_type === 'closing' &&
+      !sl.table_data?.length &&
+      (sl.bullets || []).length <= 4
+    ) {
+      return closingIdx;
+    }
+    const reqIdx = params.contentSlideIndex;
+    if (reqIdx === -2 && contentPool.length > 0) {
+      return contentPool[(targetIdx - 1) % contentPool.length];
+    }
+    if (typeof reqIdx === 'number' && reqIdx >= 0 && reqIdx < sourceSlidePaths.length) {
+      return reqIdx;
+    }
+    return Math.max(0, Math.min(sourceSlidePaths.length - 1, meta.recommended_content_slide_index));
+  };
+
+  // Remove old slide files and notesSlides from zip cleanly
+  for (const key of Object.keys(zip.files)) {
+    if (
+      /^ppt\/slides\/slide\d+\.xml$/.test(key) ||
+      /^ppt\/slides\/_rels\/slide\d+\.xml\.rels$/.test(key) ||
+      /^ppt\/notesSlides\//.test(key)
+    ) {
+      zip.remove(key);
+    }
+  }
+
+  let extraImgCounter = 1;
+  const addedImageExtensions = new Set<string>();
+
+  for (let i = 0; i < targetSlides.length; i++) {
+    const slideData = targetSlides[i];
+    const srcIdx = pickSourceIdx(i);
+    const $s = cheerio.load(sourceSlidesXml[srcIdx], { xml: true });
+    const $rels = cheerio.load(sourceSlidesRels[srcIdx], { xml: true });
+
+    // Remove dangling notes/comments/chart rels from cloned slide rels
+    $rels('Relationship').each((_ri, el) => {
+      const t = ($rels(el).attr('Type') || '').toLowerCase();
+      if (t.endsWith('/notesslide') || t.endsWith('/comments') || t.endsWith('/chart')) {
+        $rels(el).remove();
+      }
+    });
+
+    const $spTree = $s('p\\:spTree, spTree').first();
+    let maxShapeId = 10;
+    $spTree.find('p\\:cNvPr, cNvPr').each((_idx, el) => {
+      const idNum = Number($s(el).attr('id') || 0);
+      if (idNum > maxShapeId) maxShapeId = idNum;
+    });
+
+    let titleShape: cheerio.Cheerio<any> | null = null;
+    let bodyShape: cheerio.Cheerio<any> | null = null;
+
+    if (shouldClear) {
+      // Remove old sample tables, charts, diagrams
+      $spTree.find('> p\\:graphicFrame, > graphicFrame').remove();
+
+      // Clear text inside any grouped shapes so old sample labels do not leak
+      $spTree.find('> p\\:grpSp, > grpSp').each((_gi, grpEl) => {
+        const $grp = $s(grpEl);
+        const grpTxt = $grp.find('a\\:t, t').text().trim();
+        if (grpTxt) {
+          $grp.find('p\\:txBody, txBody').each((_ti, txEl) => {
+            $s(txEl).html('<a:bodyPr wrap="square" rtlCol="1"/><a:lstStyle/><a:p><a:endParaRPr lang="ar-SA"/></a:p>');
+          });
+        }
+      });
+
+      interface SpCandidate {
+        el: cheerio.Cheerio<any>;
+        phType: string;
+        hasText: boolean;
+        hasFill: boolean;
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+        maxSz: number;
+      }
+
+      const candidates: SpCandidate[] = [];
+      $spTree.children().each((_ci, child) => {
+        const tag = (child as unknown as { name?: string }).name || '';
+        if (tag !== 'p:sp' && tag !== 'sp') return;
+        const $sp = $s(child);
+        const phType = ($sp.find('p\\:ph, ph').first().attr('type') || '').toLowerCase();
+        if (phType === 'sldnum' || phType === 'dt' || phType === 'ftr') return;
+
+        const txt = $sp.find('a\\:t, t').text().replace(/\s+/g, ' ').trim();
+        const off = $sp.find('> p\\:spPr a\\:off, > spPr a\\:off, > p\\:spPr off').first();
+        const ext = $sp.find('> p\\:spPr a\\:ext, > spPr a\\:ext, > p\\:spPr ext').first();
+        const x = Number(off.attr('x')) || 0;
+        const y = Number(off.attr('y')) || 0;
+        const w = Number(ext.attr('cx')) || Math.round(cx * 0.75);
+        const h = Number(ext.attr('cy')) || Math.round(cy * 0.18);
+        const hasFill = $sp.find('> p\\:spPr > a\\:solidFill, > p\\:spPr > a\\:gradFill, > p\\:spPr > a\\:blipFill').length > 0;
+
+        let maxSz = 1400;
+        $sp.find('a\\:rPr, rPr').each((_ri, rEl) => {
+          const sz = Number($s(rEl).attr('sz') || 0);
+          if (sz > maxSz) maxSz = sz;
+        });
+
+        candidates.push({
+          el: $sp,
+          phType,
+          hasText: txt.length > 0,
+          hasFill,
+          x,
+          y,
+          w,
+          h,
+          maxSz,
+        });
+      });
+
+      const titlePhCand = candidates.find((c) => c.phType === 'title' || c.phType === 'ctrtitle');
+      if (titlePhCand) {
+        titleShape = titlePhCand.el;
+      } else {
+        const textCands = candidates
+          .filter((c) => c.hasText)
+          .sort((a, b) => (b.maxSz - a.maxSz) || (a.y - b.y));
+        if (textCands.length > 0) titleShape = textCands[0].el;
+      }
+
+      const bodyPhCand = candidates.find(
+        (c) =>
+          c.el[0] !== titleShape?.[0] &&
+          (c.phType === 'body' || c.phType === 'obj' || (i === 0 && c.phType === 'subtitle'))
+      );
+      if (bodyPhCand) {
+        bodyShape = bodyPhCand.el;
+      } else {
+        const remTextCands = candidates
+          .filter((c) => c.hasText && c.el[0] !== titleShape?.[0])
+          .sort((a, b) => b.w * b.h - a.w * a.h);
+        if (remTextCands.length > 0) bodyShape = remTextCands[0].el;
+      }
+
+      // Remove all other old text-bearing shapes or unused placeholders (preserve purely decorative shapes without text!)
+      for (const c of candidates) {
+        if (c.el[0] === titleShape?.[0] || c.el[0] === bodyShape?.[0]) continue;
+        if (c.hasText || c.phType) {
+          c.el.remove();
+        }
+      }
+    }
+
+    // Build Title & Body content for slide i
+    const isCover = i === 0;
+    const rawTitle = isCover ? (cover.title || slideData.title || meta.name) : (slideData.title || `شريحة ${i + 1}`);
+    const titleSizePt = isCover ? (rawTitle.length > 48 ? 28 : 34) : (rawTitle.length > 56 ? 20 : 24);
+
+    if (titleShape) {
+      const tColor = pickShapeTextColorHex($s, titleShape, isCover ? '0F172A' : primaryHex);
+      const $txBody = titleShape.find('p\\:txBody, txBody').first();
+      const titlePara = buildRtlParagraphXml({
+        text: rawTitle,
+        fontSizePt: titleSizePt,
+        fontFace,
+        colorHex: tColor,
+        bold: true,
+        align: isCover ? 'ctr' : 'r',
+        spaceAfterPts: 4,
+      });
+      if ($txBody.length) {
+        $txBody.html(`<a:bodyPr wrap="square" rtlCol="1" anchor="ctr"/><a:lstStyle/>${titlePara}`);
+      } else {
+        titleShape.append(`<p:txBody><a:bodyPr wrap="square" rtlCol="1" anchor="ctr"/><a:lstStyle/>${titlePara}</p:txBody>`);
+      }
+      // Ensure reasonable width if title box was narrow
+      const $tExt = titleShape.find('> p\\:spPr a\\:ext, > spPr a\\:ext').first();
+      const $tOff = titleShape.find('> p\\:spPr a\\:off, > spPr a\\:off').first();
+      if ($tExt.length && $tOff.length) {
+        const curW = Number($tExt.attr('cx') || 0);
+        if (curW > 0 && curW < cx * 0.45) {
+          const newW = Math.round(cx * 0.84);
+          $tOff.attr('x', String(Math.round((cx - newW) / 2)));
+          $tExt.attr('cx', String(newW));
+        }
+      }
+    } else {
+      const wBox = Math.round(cx * 0.86);
+      const xBox = Math.round((cx - wBox) / 2);
+      const yBox = isCover ? Math.round(cy * 0.28) : Math.round(cy * 0.06);
+      const hBox = isCover ? Math.round(cy * 0.2) : Math.round(cy * 0.14);
+      $spTree.append(
+        buildInjectedTextShapeXml({
+          id: ++maxShapeId,
+          name: `InjectedTitle_${i + 1}`,
+          x: xBox,
+          y: yBox,
+          w: wBox,
+          h: hBox,
+          paragraphsXml: buildRtlParagraphXml({
+            text: rawTitle,
+            fontSizePt: titleSizePt,
+            fontFace,
+            colorHex: primaryHex,
+            bold: true,
+            align: isCover ? 'ctr' : 'r',
+          }),
+        })
+      );
+    }
+
+    // Prepare body lines / diagram nodes / table_data
+    const hasTable = Array.isArray(slideData.table_data) && slideData.table_data.length > 0;
+    const bulletsList: string[] = [];
+    if (isCover) {
+      if (slideData.subtitle) bulletsList.push(slideData.subtitle);
+      if (Array.isArray(slideData.cover_meta) && slideData.cover_meta.length) {
+        bulletsList.push(...slideData.cover_meta.slice(0, 4));
+      }
+      if (cover.subtitle) bulletsList.push(cover.subtitle);
+      if (cover.org) bulletsList.push(`الجهة: ${cover.org}`);
+      if (cover.presenter) bulletsList.push(`إعداد: ${cover.presenter}`);
+      if (cover.date) bulletsList.push(cover.date);
+      if (!bulletsList.length && Array.isArray(slideData.bullets)) {
+        bulletsList.push(...slideData.bullets.slice(0, 4));
+      }
+    } else if (Array.isArray(slideData.bullets) && slideData.bullets.length > 0) {
+      bulletsList.push(...slideData.bullets.filter(Boolean).slice(0, 10));
+    } else if (slideData.diagram && Array.isArray(slideData.diagram.nodes) && slideData.diagram.nodes.length > 0) {
+      for (const nd of slideData.diagram.nodes.slice(0, 8)) {
+        if (nd?.label) bulletsList.push(nd.label);
+      }
+    }
+
+    if (hasTable && slideData.table_data) {
+      if (bodyShape) {
+        bodyShape.remove();
+        bodyShape = null;
+      }
+      const tblW = Math.round(cx * 0.88);
+      const tblX = Math.round((cx - tblW) / 2);
+      const tblY = Math.round(cy * 0.24);
+      const tblH = Math.round(cy * 0.66);
+      $spTree.append(
+        buildInjectedTableGraphicFrameXml({
+          id: ++maxShapeId,
+          name: `InjectedTable_${i + 1}`,
+          x: tblX,
+          y: tblY,
+          w: tblW,
+          h: tblH,
+          table: slideData.table_data,
+          headerBgHex: primaryHex,
+          fontFace,
+        })
+      );
+    } else if (bulletsList.length > 0) {
+      const totalChars = bulletsList.join(' ').length;
+      const effFontPt = isCover
+        ? 16
+        : totalChars > 650 || bulletsList.length > 7
+          ? Math.max(11, bodySize - 5)
+          : totalChars > 400 || bulletsList.length > 5
+            ? Math.max(13, bodySize - 3)
+            : bodySize;
+
+      const bodyParasXml = bulletsList
+        .map((line) =>
+          buildRtlParagraphXml({
+            text: isCover ? line : `• ${line}`,
+            fontSizePt: effFontPt,
+            fontFace,
+            colorHex: bodyShape ? pickShapeTextColorHex($s, bodyShape, '0F172A') : '0F172A',
+            bold: isCover,
+            align: isCover ? 'ctr' : 'r',
+            spaceAfterPts: isCover ? 6 : 8,
+          })
+        )
+        .join('');
+
+      if (bodyShape) {
+        const $bTx = bodyShape.find('p\\:txBody, txBody').first();
+        if ($bTx.length) {
+          $bTx.html(`<a:bodyPr wrap="square" rtlCol="1" anchor="t"/><a:lstStyle/>${bodyParasXml}`);
+        } else {
+          bodyShape.append(`<p:txBody><a:bodyPr wrap="square" rtlCol="1" anchor="t"/><a:lstStyle/>${bodyParasXml}</p:txBody>`);
+        }
+        // Expand body height safely if template sample box was tiny
+        const $bOff = bodyShape.find('> p\\:spPr a\\:off, > spPr a\\:off').first();
+        const $bExt = bodyShape.find('> p\\:spPr a\\:ext, > spPr a\\:ext').first();
+        if ($bOff.length && $bExt.length) {
+          const by = Number($bOff.attr('y') || Math.round(cy * 0.24));
+          const bw = Number($bExt.attr('cx') || Math.round(cx * 0.84));
+          const bh = Number($bExt.attr('cy') || 0);
+          const minNeededH = Math.round(cy * (isCover ? 0.28 : 0.56));
+          if (bh < minNeededH) {
+            $bExt.attr('cy', String(Math.min(Math.round(cy * 0.92 - by), minNeededH)));
+          }
+          // Expand only genuinely tiny boxes; keep intentional split-layout boxes (>=34% width) intact
+          if (bw < cx * 0.30) {
+            const nw = Math.round(cx * 0.84);
+            $bOff.attr('x', String(Math.round((cx - nw) / 2)));
+            $bExt.attr('cx', String(nw));
+          }
+        }
+      } else {
+        const bW = Math.round(cx * 0.86);
+        const bX = Math.round((cx - bW) / 2);
+        const bY = isCover ? Math.round(cy * 0.52) : Math.round(cy * 0.23);
+        const bH = isCover ? Math.round(cy * 0.34) : Math.round(cy * 0.68);
+        $spTree.append(
+          buildInjectedTextShapeXml({
+            id: ++maxShapeId,
+            name: `InjectedBody_${i + 1}`,
+            x: bX,
+            y: bY,
+            w: bW,
+            h: bH,
+            paragraphsXml: bodyParasXml,
+          })
+        );
+      }
+    } else if (bodyShape) {
+      const $bTx = bodyShape.find('p\\:txBody, txBody').first();
+      if ($bTx.length) {
+        $bTx.html('<a:bodyPr wrap="square" rtlCol="1"/><a:lstStyle/><a:p><a:endParaRPr lang="ar-SA"/></a:p>');
+      }
+    }
+
+    // Optional uploaded image attachment on slide
+    const slideImgData = slideData.image_data || (i === 0 ? images[0] : images.length > 1 ? images[(i % (images.length - 1)) + 1] : '');
+    if (slideImgData && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(slideImgData)) {
+      const m = slideImgData.match(/^data:image\/([a-zA-Z0-9]+);base64,([\s\S]+)$/);
+      if (m) {
+        const ext = m[1].toLowerCase() === 'jpeg' ? 'jpg' : m[1].toLowerCase();
+        const mediaName = `tpl_injected_img_${extraImgCounter++}.${ext}`;
+        zip.file(`ppt/media/${mediaName}`, Buffer.from(m[2], 'base64'));
+        addedImageExtensions.add(ext);
+        const imgRid = `rIdTplImg${extraImgCounter}`;
+        $rels('Relationships').append(
+          `<Relationship Id="${imgRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${mediaName}"/>`
+        );
+        const picW = Math.round(cx * 0.22);
+        const picH = Math.round(cy * 0.28);
+        const picX = Math.round(cx * 0.05);
+        const picY = Math.round(cy * 0.65);
+        $spTree.append(
+          `<p:pic><p:nvPicPr><p:cNvPr id="${++maxShapeId}" name="InjectedPic_${extraImgCounter}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="${imgRid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="${picX}" y="${picY}"/><a:ext cx="${picW}" cy="${picH}"/></a:xfrm><a:prstGeom pr="roundRect"><a:avLst/></a:prstGeom></p:spPr></p:pic>`
+        );
+      }
+    }
+
+    zip.file(`ppt/slides/slide${i + 1}.xml`, $s.xml());
+    zip.file(`ppt/slides/_rels/slide${i + 1}.xml.rels`, $rels.xml());
+  }
+
+  // Sync ppt/_rels/presentation.xml.rels & ppt/presentation.xml
+  const $presRels = cheerio.load(presRelsXml, { xml: true });
+  $presRels('Relationship').each((_ri, el) => {
+    const t = ($presRels(el).attr('Type') || '').toLowerCase();
+    if (t.endsWith('/slide') || t.endsWith('/notesslide')) {
+      $presRels(el).remove();
+    }
+  });
+  let maxRelNum = 100;
+  $presRels('Relationship').each((_ri, el) => {
+    const num = Number(($presRels(el).attr('Id') || '').replace(/\D+/g, ''));
+    if (num >= maxRelNum) maxRelNum = num + 1;
+  });
+
+  const $pres = cheerio.load(presXml, { xml: true });
+  let $sldIdLst = $pres('p\\:sldIdLst, sldIdLst').first();
+  if (!$sldIdLst.length) {
+    $pres('p\\:presentation, presentation').first().append('<p:sldIdLst/>');
+    $sldIdLst = $pres('p\\:sldIdLst, sldIdLst').first();
+  }
+  $sldIdLst.empty();
+
+  for (let i = 0; i < targetSlides.length; i++) {
+    const rid = `rIdSlideGen${maxRelNum + i + 1}`;
+    $presRels('Relationships').append(
+      `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${i + 1}.xml"/>`
+    );
+    $sldIdLst.append(`<p:sldId id="${256 + i}" r:id="${rid}"/>`);
+  }
+
+  // Sync [Content_Types].xml
+  const $ct = cheerio.load(ctXml, { xml: true });
+  $ct('Override').each((_ri, el) => {
+    const pn = ($ct(el).attr('PartName') || '').toLowerCase();
+    if (/^\/ppt\/slides\/slide\d+\.xml$/.test(pn) || /^\/ppt\/notesslides\//.test(pn)) {
+      $ct(el).remove();
+    }
+  });
+  for (let i = 0; i < targetSlides.length; i++) {
+    $ct('Types').append(
+      `<Override PartName="/ppt/slides/slide${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>`
+    );
+  }
+  for (const ext of addedImageExtensions) {
+    const hasDef = $ct(`Default[Extension="${ext}"]`).length > 0;
+    if (!hasDef) {
+      const mime = ext === 'png' ? 'image/png' : ext === 'gif' ? 'image/gif' : ext === 'webp' ? 'image/webp' : 'image/jpeg';
+      $ct('Types').append(`<Default Extension="${ext}" ContentType="${mime}"/>`);
+    }
+  }
+
+  zip.file('ppt/_rels/presentation.xml.rels', $presRels.xml());
+  zip.file('ppt/presentation.xml', $pres.xml());
+  zip.file('[Content_Types].xml', $ct.xml());
+
+  const outBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const safeBase = (params.filenamePrefix || meta.name || 'presentation')
+    .replace(/[^a-zA-Z0-9\u0600-\u06FF_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48) || 'presentation';
+  const filename = `${safeBase}_${Date.now()}.pptx`;
+  const filePath = path.join(params.outputDir, filename);
+  fs.writeFileSync(filePath, outBuf);
+
+  return {
+    filename,
+    filePath,
+    themeName: `قالب مرفوع: ${meta.name}`,
+    layout: 'uploaded_pptx_template',
+  };
+}
+
+/* ============================================================================
+ * مُنشئ ملفات PDF بهيئة شرائح PowerPoint (16:9 Landscape + دعم العربية RTL)
+ * ============================================================================ */
+
+function wrapCanvasTextRtl(
+  ctx: ReturnType<ReturnType<typeof createCanvas>['getContext']>,
+  text: string,
+  maxWidth: number
+): string[] {
+  const words = String(text || '').trim().split(/\s+/).filter(Boolean);
+  if (!words.length) return [];
+  const lines: string[] = [];
+  let cur = words[0];
+  for (let i = 1; i < words.length; i++) {
+    const test = `${cur} ${words[i]}`;
+    if (ctx.measureText(test).width <= maxWidth) {
+      cur = test;
+    } else {
+      lines.push(cur);
+      cur = words[i];
+    }
+  }
+  lines.push(cur);
+  return lines;
+}
+
+export async function buildSlidePdfFile(params: {
+  outputDir: string;
+  slides: SlideItem[];
+  themeColor?: string;
+  customTemplates?: StudioCanvaTemplate[];
+  coverData?: Record<string, string> | null;
+  uploadedTemplateId?: string;
+  contentSlideIndex?: number;
+  htmlTheme?: HtmlExtractedTheme | null;
+  preserveHtmlTheme?: boolean;
+  filenamePrefix?: string;
+}): Promise<{ filename: string; filePath: string; numPages: number; themeName: string }> {
+  registerStudioCanvasFonts();
+  fs.mkdirSync(params.outputDir, { recursive: true });
+
+  const uploadedEntry = params.uploadedTemplateId
+    ? getUploadedPptxTemplate(params.uploadedTemplateId)
+    : null;
+  const meta = uploadedEntry?.meta || null;
+
+  let c: ThemeColors = { ...CLASSIC_THEMES.blue };
+  let themeName = (params.themeColor && CLASSIC_THEMES[params.themeColor]?.name) || CLASSIC_THEMES.blue.name;
+
+  if (params.preserveHtmlTheme && params.htmlTheme) {
+    c = { ...params.htmlTheme.colors };
+    themeName = params.htmlTheme.name || 'تصميم HTML الأصلي';
+  } else if (meta) {
+    const primaryCol = meta.colors.find((hx) => hexLuma(hx) < 145) || '#1E3A8A';
+    const secondaryCol = meta.colors.find((hx) => hx !== primaryCol && hexLuma(hx) < 170) || '#0F766E';
+    const accentCol = meta.colors.find((hx) => hx !== primaryCol && hx !== secondaryCol) || '#F59E0B';
+    c = {
+      primary: primaryCol,
+      secondary: secondaryCol,
+      accent: accentCol,
+      bg: '#FFFFFF',
+      card_bg: '#F8FAFC',
+      text_dark: '#0F172A',
+      text_light: '#FFFFFF',
+    };
+    themeName = `${meta.source_type === 'pdf' ? 'قالب PDF مرفوع' : 'قالب مرفوع'}: ${meta.name}`;
+  } else {
+    const matchedTpl = (params.customTemplates || PRESENTATION_CANVA_TEMPLATES).find(
+      (t) => t.id === params.themeColor
+    );
+    if (matchedTpl) {
+      c = { ...matchedTpl.colors };
+      themeName = matchedTpl.name;
+    } else if (params.themeColor && CLASSIC_THEMES[params.themeColor]) {
+      c = { ...CLASSIC_THEMES[params.themeColor] };
+      themeName = CLASSIC_THEMES[params.themeColor].name;
+    }
+  }
+
+  const ratio = meta ? meta.width_in / Math.max(0.1, meta.height_in) : 16 / 9;
+  const cw = 1440;
+  const ch = Math.max(600, Math.round(cw / ratio));
+
+  const targetSlides: SlideItem[] = params.slides.length
+    ? params.slides
+    : [{ title: params.filenamePrefix || 'عرض تقديمي', bullets: ['محتوى العرض'], slide_type: 'title' }];
+
+  const contentPool = meta
+    ? meta.slides_summary.filter((s) => s.role !== 'cover' && s.role !== 'closing').map((s) => s.index)
+    : [];
+  const closingIdx = meta?.slides_summary.find((s) => s.role === 'closing')?.index ?? -1;
+
+  const pickPdfBgIdx = (targetIdx: number): number => {
+    if (!meta || !meta.slides_summary.length) return -1;
+    if (targetIdx === 0) return 0;
+    const sl = targetSlides[targetIdx];
+    if (
+      targetIdx === targetSlides.length - 1 &&
+      closingIdx >= 0 &&
+      sl.slide_type === 'closing' &&
+      !sl.table_data?.length
+    ) {
+      return closingIdx;
+    }
+    const reqIdx = params.contentSlideIndex;
+    if (reqIdx === -2 && contentPool.length > 0) {
+      return contentPool[(targetIdx - 1) % contentPool.length];
+    }
+    if (typeof reqIdx === 'number' && reqIdx >= 0 && reqIdx < meta.slides_summary.length) {
+      return reqIdx;
+    }
+    return Math.max(0, Math.min(meta.slides_summary.length - 1, meta.recommended_content_slide_index));
+  };
+
+  const pdfDoc = await PDFDocument.create();
+  const pdfPageW = 960;
+  const pdfPageH = Math.round((pdfPageW * ch) / cw);
+  const cover = params.coverData || {};
+
+  // Cache loaded background PNGs by path
+  const bgImgCache = new Map<string, Awaited<ReturnType<typeof loadImage>>>();
+
+  for (let i = 0; i < targetSlides.length; i++) {
+    const sl = targetSlides[i];
+    const isCover = i === 0;
+    const cvs = createCanvas(cw, ch);
+    const ctx = cvs.getContext('2d');
+
+    const bgIdx = pickPdfBgIdx(i);
+    const bgMeta = bgIdx >= 0 && meta ? meta.slides_summary[bgIdx] : null;
+    const cleanBgPath = bgMeta?.clean_bg_path;
+
+    let hasPhotoBg = false;
+    if (cleanBgPath && fs.existsSync(cleanBgPath)) {
+      let bgImg = bgImgCache.get(cleanBgPath);
+      if (!bgImg) {
+        bgImg = await loadImage(cleanBgPath);
+        bgImgCache.set(cleanBgPath, bgImg);
+      }
+      ctx.drawImage(bgImg, 0, 0, cw, ch);
+      hasPhotoBg = true;
+    } else {
+      // Draw sleek PowerPoint slide background matching theme colors
+      if (isCover) {
+        const grad = ctx.createLinearGradient(0, 0, cw, ch);
+        grad.addColorStop(0, c.primary || '#1E3A8A');
+        grad.addColorStop(1, c.secondary || '#0F766E');
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, cw, ch);
+        // Subtle geometric accent card on cover
+        ctx.fillStyle = 'rgba(255,255,255,0.08)';
+        ctx.fillRect(cw * 0.06, ch * 0.14, cw * 0.88, ch * 0.72);
+        ctx.fillStyle = c.accent || '#F59E0B';
+        ctx.fillRect(cw * 0.06, ch * 0.14, cw * 0.88, 12);
+      } else {
+        ctx.fillStyle = c.bg || '#FFFFFF';
+        ctx.fillRect(0, 0, cw, ch);
+        // Top header bar
+        ctx.fillStyle = c.primary || '#1E3A8A';
+        ctx.fillRect(0, 0, cw, 16);
+        // Header bottom divider
+        ctx.fillStyle = '#E2E8F0';
+        ctx.fillRect(cw * 0.06, ch * 0.19, cw * 0.88, 3);
+        // Bottom accent strip
+        ctx.fillStyle = c.accent || '#F59E0B';
+        ctx.fillRect(0, ch - 8, cw, 8);
+      }
+    }
+
+    const titleBox = bgMeta?.title_box || (isCover ? { x: 0.1, y: 0.24, w: 0.8, h: 0.2 } : { x: 0.07, y: 0.05, w: 0.86, h: 0.13 });
+    const bodyBox = bgMeta?.body_box || (isCover ? { x: 0.14, y: 0.48, w: 0.72, h: 0.36 } : { x: 0.07, y: 0.23, w: 0.86, h: 0.68 });
+    const titleColor = hasPhotoBg
+      ? bgMeta?.title_color || (isCover ? '#FACC15' : c.primary)
+      : isCover
+        ? '#FFFFFF'
+        : c.primary || '#1E3A8A';
+    const bodyColor = hasPhotoBg
+      ? bgMeta?.body_color || '#0F172A'
+      : isCover
+        ? '#F1F5F9'
+        : c.text_dark || '#0F172A';
+
+    // Draw Slide Title
+    const rawTitle = isCover ? cover.title || sl.title || meta?.name || 'عرض تقديمي' : sl.title || `شريحة ${i + 1}`;
+    const tFontSize = isCover ? (rawTitle.length > 42 ? 40 : 48) : rawTitle.length > 52 ? 28 : 34;
+    ctx.direction = 'rtl';
+    ctx.font = `bold ${tFontSize}px "Noto Kufi Arabic Bold", "Noto Sans Arabic Bold", "DejaVu Sans Bold"`;
+    ctx.fillStyle = titleColor;
+    const tBoxW = Math.max(240, titleBox.w * cw - 20);
+    const tLines = wrapCanvasTextRtl(ctx, rawTitle, tBoxW).slice(0, 3);
+    const tLineH = tFontSize * 1.4;
+    const tStartY = titleBox.y * ch + Math.max(tFontSize, (titleBox.h * ch - tLines.length * tLineH) / 2 + tFontSize * 0.75);
+    ctx.textAlign = isCover ? 'center' : 'right';
+    const tX = isCover ? (titleBox.x + titleBox.w / 2) * cw : (titleBox.x + titleBox.w) * cw - 12;
+    tLines.forEach((ln, li) => {
+      ctx.fillText(ln, tX, tStartY + li * tLineH);
+    });
+
+    // Draw Body Content (Bullets or Table)
+    const hasTable = Array.isArray(sl.table_data) && sl.table_data.length > 0;
+    const bX = bodyBox.x * cw;
+    const bY = bodyBox.y * ch;
+    const bW = Math.max(240, bodyBox.w * cw);
+    const bH = Math.max(160, bodyBox.h * ch);
+
+    if (hasTable && sl.table_data) {
+      const rows = sl.table_data.slice(0, 12);
+      const colCnt = Math.max(1, ...rows.map((r) => r.length));
+      const rowH = Math.min(62, Math.max(34, Math.floor(bH / Math.max(1, rows.length))));
+      const colW = bW / colCnt;
+      const tblFontSz = rows.length > 8 ? 16 : 20;
+      for (let ri = 0; ri < rows.length; ri++) {
+        const isHdr = ri === 0;
+        const ry = bY + ri * rowH;
+        for (let ci = 0; ci < colCnt; ci++) {
+          // RTL visual order: column 0 on the right
+          const rx = bX + (colCnt - 1 - ci) * colW;
+          ctx.fillStyle = isHdr ? c.primary || '#1E3A8A' : ri % 2 === 1 ? '#F8FAFC' : '#FFFFFF';
+          ctx.fillRect(rx, ry, colW, rowH);
+          ctx.strokeStyle = '#CBD5E1';
+          ctx.lineWidth = 1.5;
+          ctx.strokeRect(rx, ry, colW, rowH);
+          ctx.font = `${isHdr ? 'bold ' : ''}${tblFontSz}px "Noto Kufi Arabic Bold", "Noto Kufi Arabic", "DejaVu Sans"`;
+          ctx.fillStyle = isHdr ? '#FFFFFF' : '#0F172A';
+          ctx.textAlign = 'center';
+          ctx.direction = 'rtl';
+          const cellText = String(rows[ri][ci] ?? '').trim().slice(0, 46);
+          ctx.fillText(cellText, rx + colW / 2, ry + rowH * 0.62, colW - 14);
+        }
+      }
+    } else {
+      const bodyLines: string[] = [];
+      if (isCover) {
+        if (sl.subtitle) bodyLines.push(sl.subtitle);
+        if (Array.isArray(sl.cover_meta)) bodyLines.push(...sl.cover_meta.slice(0, 4));
+        if (cover.subtitle) bodyLines.push(cover.subtitle);
+        if (cover.org) bodyLines.push(`الجهة: ${cover.org}`);
+        if (cover.presenter) bodyLines.push(`إعداد: ${cover.presenter}`);
+        if (cover.date) bodyLines.push(cover.date);
+        if (!bodyLines.length && Array.isArray(sl.bullets)) bodyLines.push(...sl.bullets.slice(0, 5));
+      } else if (Array.isArray(sl.bullets) && sl.bullets.length > 0) {
+        bodyLines.push(...sl.bullets.filter(Boolean).slice(0, 10));
+      } else if (sl.diagram?.nodes?.length) {
+        for (const nd of sl.diagram.nodes.slice(0, 8)) {
+          if (nd?.label) bodyLines.push(nd.label);
+        }
+      }
+
+      const totalChars = bodyLines.join(' ').length;
+      const bFontSize = isCover ? 26 : totalChars > 600 || bodyLines.length > 7 ? 20 : totalChars > 350 || bodyLines.length > 5 ? 23 : 26;
+      ctx.font = `${isCover ? 'bold ' : ''}${bFontSize}px "Noto Kufi Arabic Bold", "Noto Kufi Arabic", "DejaVu Sans"`;
+      ctx.fillStyle = bodyColor;
+      ctx.direction = 'rtl';
+      ctx.textAlign = isCover ? 'center' : 'right';
+
+      let curY = bY + bFontSize * 1.15;
+      const lineStep = bFontSize * 1.55;
+      const maxY = bY + bH;
+      const anchorX = isCover ? bX + bW / 2 : bX + bW - 22;
+
+      for (const item of bodyLines) {
+        const prefix = isCover ? '' : '• ';
+        const wrapped = wrapCanvasTextRtl(ctx, `${prefix}${item}`, Math.max(200, bW - 32));
+        for (const wline of wrapped) {
+          if (curY > maxY) break;
+          ctx.fillText(wline, anchorX, curY);
+          curY += lineStep;
+        }
+        curY += 6;
+        if (curY > maxY) break;
+      }
+    }
+
+    // Slide number badge on non-cover slides
+    if (!isCover && !hasPhotoBg) {
+      ctx.font = 'bold 16px "Noto Kufi Arabic Bold", "DejaVu Sans Bold"';
+      ctx.fillStyle = '#64748B';
+      ctx.textAlign = 'left';
+      ctx.direction = 'ltr';
+      ctx.fillText(`${i + 1} / ${targetSlides.length}`, 36, ch - 26);
+    }
+
+    const jpegBuf = cvs.toBuffer('image/jpeg', 92);
+    const pdfImg = await pdfDoc.embedJpg(jpegBuf);
+    const pdfPage = pdfDoc.addPage([pdfPageW, pdfPageH]);
+    pdfPage.drawImage(pdfImg, { x: 0, y: 0, width: pdfPageW, height: pdfPageH });
+  }
+
+  const pdfBytes = await pdfDoc.save();
+  const safeBase =
+    (params.filenamePrefix || meta?.name || 'presentation')
+      .replace(/[^a-zA-Z0-9\u0600-\u06FF_-]+/g, '_')
+      .replace(/^_+|_+$/g, '')
+      .slice(0, 48) || 'presentation';
+  const filename = `${safeBase}_slides_${Date.now()}.pdf`;
+  const filePath = path.join(params.outputDir, filename);
+  fs.writeFileSync(filePath, pdfBytes);
+
+  return {
+    filename,
+    filePath,
+    numPages: targetSlides.length,
+    themeName,
+  };
+}
+

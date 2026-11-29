@@ -19,6 +19,8 @@ import re
 import time
 import urllib.parse
 import urllib.request
+import uuid
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
@@ -45,8 +47,9 @@ CANVA_IMG_CACHE_DIR = DATA_DIR / "canva_img_cache"
 FETCHED_CANVA_FILE = DATA_DIR / "edu_canva_fetched.json"
 STUDIO_CANVA_CUSTOM_FILE = DATA_DIR / "studio_canva_custom.json"
 GOOGLE_ACCOUNTS_FILE = DATA_DIR / "canva_google_accounts.json"
+UPLOADED_PPTX_CACHE_DIR = DATA_DIR / "uploaded_pptx_templates"
 
-for d in (DATA_DIR, OUTPUTS_DIR, PROCESSED_CANVA_DIR, CANVA_IMG_CACHE_DIR):
+for d in (DATA_DIR, OUTPUTS_DIR, PROCESSED_CANVA_DIR, CANVA_IMG_CACHE_DIR, UPLOADED_PPTX_CACHE_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 
@@ -968,8 +971,38 @@ def build_pptx_bytes(slides: List[Dict[str, Any]], theme_colors: Optional[Dict[s
 
 
 def html_to_slides(html: str) -> List[Dict[str, Any]]:
+    raw = str(html or "")
+    # Fast exact .slide container extraction when HTML defines slides explicitly
+    slide_matches = re.findall(
+        r'<div\b[^>]*class=["\'][^"\']*\bslide\b[^"\']*["\'][^>]*>(.*?)</div>\s*(?=<div\b[^>]*class=["\'][^"\']*\bslide\b|</body>|$)',
+        raw,
+        re.I | re.S,
+    )
+    if len(slide_matches) >= 2:
+        exact_slides: List[Dict[str, Any]] = []
+        for idx, chunk in enumerate(slide_matches):
+            h_m = re.search(r'<h[12][^>]*>(.*?)</h[12]>', chunk, re.I | re.S)
+            heading = clean_text(re.sub(r'<[^>]+>', ' ', h_m.group(1))) if h_m else f"شريحة {idx + 1}"
+            items = [
+                clean_text(re.sub(r'<[^>]+>', ' ', li))
+                for li in re.findall(r'<li[^>]*>(.*?)</li>', chunk, re.I | re.S)
+            ]
+            if not items:
+                items = [
+                    clean_text(re.sub(r'<[^>]+>', ' ', p))
+                    for p in re.findall(r'<p[^>]*>(.*?)</p>', chunk, re.I | re.S)
+                ]
+            items = [x[:200] for x in items if x and x != heading][:12]
+            exact_slides.append({
+                "title": heading,
+                "bullets": items if items else [heading],
+                "slide_type": "title" if idx == 0 else "content",
+            })
+        if exact_slides:
+            return exact_slides
+
     parser = FastHtmlDomExtractor()
-    parser.feed(html or "")
+    parser.feed(raw)
     parser.close()
     title = clean_text("".join(parser.doc_title_parts)) or "عرض تقديمي"
     slides: List[Dict[str, Any]] = [{"title": title, "bullets": [title], "slide_type": "title"}]
@@ -989,6 +1022,466 @@ def html_to_slides(html: str) -> List[Dict[str, Any]]:
     if cur_bullets:
         slides.append({"title": cur_heading, "bullets": cur_bullets, "slide_type": "content"})
     return slides
+
+
+def split_text_to_slides(text: str, title_override: str = "", num_slides: int = 7) -> List[Dict[str, Any]]:
+    clean = (text or "").strip()
+    target_count = max(3, min(24, int(num_slides or 7)))
+    lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
+    if len(lines) <= 2 and len(clean) > 140:
+        sents = [s.strip() for s in re.split(r"(?<=[.،؛!?\n])\s+|\s*[-•●▪]\s+", clean) if len(s.strip()) > 3]
+        if len(sents) > 2:
+            lines = sents
+    first_title = title_override or (lines[0][:75] if lines else "عرض تقديمي احترافي")
+    content_lines = lines if title_override else lines[1:]
+    slides: List[Dict[str, Any]] = [{
+        "title": first_title,
+        "bullets": [b[:110] for b in content_lines[:3]] if content_lines else ["نظرة عامة", "المحاور الرئيسية"],
+        "slide_type": "title",
+    }]
+    rem_slots = max(1, target_count - 2)
+    if content_lines:
+        chunk_sz = max(1, (len(content_lines) + rem_slots - 1) // rem_slots)
+        for i in range(0, len(content_lines), chunk_sz):
+            if len(slides) >= target_count - 1:
+                break
+            chunk = content_lines[i:i + chunk_sz]
+            stitle = chunk[0] if len(chunk[0]) <= 58 else f"المحور {len(slides)}"
+            bullets = chunk[1:7] if len(chunk) > 1 else chunk
+            slides.append({"title": stitle, "bullets": [b[:150] for b in bullets], "slide_type": "content"})
+    else:
+        for i in range(1, target_count - 1):
+            slides.append({"title": f"المحور الرئيسي {i}", "bullets": ["تفاصيل وعناصر المحور"], "slide_type": "content"})
+    slides.append({"title": "الخلاصة والتوصيات", "bullets": ["تلخيص أبرز النتائج", "شكراً لحسن المتابعة"], "slide_type": "closing"})
+    return slides
+
+
+_PPTX_NS = {
+    "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+    "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    "rel": "http://schemas.openxmlformats.org/package/2006/relationships",
+    "ct": "http://schemas.openxmlformats.org/package/2006/content-types",
+}
+for _pfx, _uri in _PPTX_NS.items():
+    if _pfx not in ("rel", "ct"):
+        ET.register_namespace(_pfx, _uri)
+
+
+def _get_ordered_pptx_slide_paths(zf: zipfile.ZipFile, pres_xml: bytes, pres_rels_xml: bytes) -> List[str]:
+    rel_map: Dict[str, str] = {}
+    if pres_rels_xml:
+        r_root = ET.fromstring(pres_rels_xml)
+        for rel in r_root:
+            rid = rel.attrib.get("Id", "")
+            tgt = rel.attrib.get("Target", "").lstrip("/")
+            if rid and tgt:
+                rel_map[rid] = tgt if tgt.startswith("ppt/") else f"ppt/{tgt}"
+    ordered: List[str] = []
+    if pres_xml:
+        p_root = ET.fromstring(pres_xml)
+        for sld_id in p_root.findall(".//p:sldId", _PPTX_NS):
+            rid = sld_id.attrib.get(f"{{{_PPTX_NS['r']}}}id", "")
+            mapped = rel_map.get(rid, "")
+            if mapped and mapped in zf.namelist() and mapped not in ordered:
+                ordered.append(mapped)
+    if ordered:
+        return ordered
+    return sorted(
+        [n for n in zf.namelist() if re.match(r"^ppt/slides/slide\d+\.xml$", n)],
+        key=lambda p: int(re.search(r"(\d+)", p).group(1)),
+    )
+
+
+def _inspect_uploaded_pdf_as_pptx_template(file_bytes: bytes, original_name: str) -> Dict[str, Any]:
+    import subprocess
+    gs_bin = shutil.which("gs")
+    if not gs_bin:
+        raise ValueError("أداة Ghostscript غير متوفرة لمعالجة ملفات PDF.")
+    base_name = Path(original_name or "template.pdf").stem.strip() or "قالب_PDF"
+    tpl_id = f"tpl_pptx_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    clean_dir = UPLOADED_PPTX_CACHE_DIR / f"{tpl_id}_pages"
+    clean_dir.mkdir(parents=True, exist_ok=True)
+    tmp_pdf = clean_dir / "_source.pdf"
+    tmp_pdf.write_bytes(file_bytes)
+    subprocess.run(
+        [
+            gs_bin, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dFILTERTEXT",
+            "-sDEVICE=png16m", "-r96", "-dFirstPage=1", "-dLastPage=30",
+            f"-sOutputFile={clean_dir / 'page_%03d.png'}", str(tmp_pdf),
+        ],
+        check=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        tmp_pdf.unlink()
+    except Exception:
+        pass
+    png_files = sorted(clean_dir.glob("page_*.png"))
+    if not png_files:
+        raise ValueError("تعذر استخراج صفحات صالحة من ملف PDF المرفوع.")
+
+    slides_payload = [
+        {"title": f"عنوان الشريحة {i + 1}", "bullets": [f"محتوى الشريحة {i + 1}"], "slide_type": "title" if i == 0 else "content"}
+        for i in range(len(png_files))
+    ]
+    base_pptx = build_pptx_bytes(slides_payload)
+    zin = zipfile.ZipFile(io.BytesIO(base_pptx), "r")
+    buf_out = io.BytesIO()
+    with zin, zipfile.ZipFile(buf_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        copied = set()
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "[Content_Types].xml":
+                ct_txt = data.decode("utf-8")
+                if 'Extension="png"' not in ct_txt:
+                    ct_txt = ct_txt.replace("<Types ", '<Types ').replace("</Types>", '<Default Extension="png" ContentType="image/png"/></Types>')
+                data = ct_txt.encode("utf-8")
+            zout.writestr(item.filename, data)
+            copied.add(item.filename)
+        for idx, ppng in enumerate(png_files, start=1):
+            media_name = f"pdf_bg_{idx}.png"
+            zout.writestr(f"ppt/media/{media_name}", ppng.read_bytes())
+            rels_path = f"ppt/slides/_rels/slide{idx}.xml.rels"
+            rels_xml = (zin.read(rels_path).decode("utf-8") if rels_path in copied else '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>')
+            rels_xml = rels_xml.replace("</Relationships>", f'<Relationship Id="rIdPdfBg{idx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/{media_name}"/></Relationships>')
+            zout.writestr(rels_path, rels_xml.encode("utf-8"))
+            sld_path = f"ppt/slides/slide{idx}.xml"
+            sld_xml = zin.read(sld_path).decode("utf-8")
+            bg_pic = (
+                f'<p:pic><p:nvPicPr><p:cNvPr id="7{idx}" name="PdfBg_{idx}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr>'
+                f'<p:blipFill><a:blip r:embed="rIdPdfBg{idx}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill>'
+                f'<p:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="12192000" cy="6858000"/></a:xfrm><a:prstGeom pr="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>'
+            )
+            sld_xml = sld_xml.replace("</p:grpSpPr>", f"</p:grpSpPr>{bg_pic}", 1)
+            zout.writestr(sld_path, sld_xml.encode("utf-8"))
+
+    pptx_bytes = buf_out.getvalue()
+    (UPLOADED_PPTX_CACHE_DIR / f"{tpl_id}.pptx").write_bytes(pptx_bytes)
+    slides_summary = [
+        {
+            "index": i,
+            "slide_number": i + 1,
+            "path": f"ppt/slides/slide{i + 1}.xml",
+            "title_preview": f"صفحة PDF {i + 1}",
+            "text_shapes_count": 2,
+            "has_title_ph": True,
+            "has_body_ph": True,
+            "role": "cover" if i == 0 else "content",
+            "clean_bg_path": str(png_files[i]),
+        }
+        for i in range(len(png_files))
+    ]
+    meta: Dict[str, Any] = {
+        "template_id": tpl_id,
+        "name": base_name,
+        "filename": original_name or f"{base_name}.pdf",
+        "source_type": "pdf",
+        "clean_pages_dir": str(clean_dir),
+        "slide_count": len(png_files),
+        "width_emu": 12192000,
+        "height_emu": 6858000,
+        "width_in": 13.33,
+        "height_in": 7.5,
+        "aspect_ratio": "16:9",
+        "colors": ["#1E3A8A", "#0F766E", "#F59E0B"],
+        "fonts": ["Cairo"],
+        "slides_summary": slides_summary,
+        "recommended_content_slide_index": 1 if len(png_files) > 1 else 0,
+    }
+    (UPLOADED_PPTX_CACHE_DIR / f"{tpl_id}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return meta
+
+
+def inspect_uploaded_pptx_template(file_bytes: bytes, original_name: str) -> Dict[str, Any]:
+    if file_bytes[:5] == b"%PDF-" or str(original_name or "").lower().endswith(".pdf"):
+        return _inspect_uploaded_pdf_as_pptx_template(file_bytes, original_name)
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(file_bytes), "r")
+    except Exception:
+        raise ValueError("تعذرت قراءة الملف — تأكد أن الملف بصيغة PowerPoint (.pptx) أو PDF (.pdf) صالحة.")
+
+    with zf:
+        if "ppt/presentation.xml" not in zf.namelist():
+            raise ValueError("الملف المرفوع لا يحتوي على بنية عرض تقديمي صالحة.")
+        pres_xml = zf.read("ppt/presentation.xml")
+        pres_rels = zf.read("ppt/_rels/presentation.xml.rels") if "ppt/_rels/presentation.xml.rels" in zf.namelist() else b""
+        p_root = ET.fromstring(pres_xml)
+        sz_el = p_root.find(".//p:sldSz", _PPTX_NS)
+        cx = int(sz_el.attrib.get("cx", "12192000")) if sz_el is not None else 12192000
+        cy = int(sz_el.attrib.get("cy", "6858000")) if sz_el is not None else 6858000
+        w_in = round(cx / 914400.0, 2)
+        h_in = round(cy / 914400.0, 2)
+        ratio = w_in / max(0.1, h_in)
+        aspect = "16:9" if abs(ratio - 16 / 9) < 0.15 else ("4:3" if abs(ratio - 4 / 3) < 0.15 else f"{w_in}x{h_in}")
+
+        colors: List[str] = []
+        fonts: List[str] = []
+        if "ppt/theme/theme1.xml" in zf.namelist():
+            t_root = ET.fromstring(zf.read("ppt/theme/theme1.xml"))
+            for clr in t_root.findall(".//a:srgbClr", _PPTX_NS):
+                v = (clr.attrib.get("val") or "").upper()
+                if re.match(r"^[0-9A-F]{6}$", v) and v not in ("FFFFFF", "000000") and f"#{v}" not in colors:
+                    colors.append(f"#{v}")
+            for ft in t_root.findall(".//a:latin", _PPTX_NS) + t_root.findall(".//a:cs", _PPTX_NS):
+                tf = (ft.attrib.get("typeface") or "").strip()
+                if tf and not tf.startswith("+") and tf not in fonts:
+                    fonts.append(tf)
+
+        slide_paths = _get_ordered_pptx_slide_paths(zf, pres_xml, pres_rels)
+        if not slide_paths:
+            raise ValueError("لم يتم العثور على شرائح داخل ملف القالب المرفوع.")
+
+        slides_summary: List[Dict[str, Any]] = []
+        for idx, spath in enumerate(slide_paths):
+            s_root = ET.fromstring(zf.read(spath))
+            title_prev = ""
+            txt_cnt = 0
+            has_t = False
+            has_b = False
+            sp_tree = s_root.find(".//p:spTree", _PPTX_NS)
+            if sp_tree is not None:
+                for sp in sp_tree.findall("p:sp", _PPTX_NS):
+                    ph = sp.find(".//p:ph", _PPTX_NS)
+                    ph_type = (ph.attrib.get("type", "").lower() if ph is not None else "")
+                    if ph_type in ("title", "ctrtitle"):
+                        has_t = True
+                    if ph_type in ("body", "obj", "subtitle"):
+                        has_b = True
+                    t_txt = " ".join((t.text or "").strip() for t in sp.findall(".//a:t", _PPTX_NS) if t.text).strip()
+                    if t_txt:
+                        txt_cnt += 1
+                        if not title_prev:
+                            title_prev = t_txt[:60]
+            role = "cover" if idx == 0 else ("closing" if idx == len(slide_paths) - 1 and len(slide_paths) >= 3 and re.search(r"شكر|ختام|thank|end", title_prev, re.I) else "content")
+            slides_summary.append({
+                "index": idx,
+                "slide_number": idx + 1,
+                "path": spath,
+                "title_preview": title_prev or f"شريحة {idx + 1}",
+                "text_shapes_count": txt_cnt,
+                "has_title_ph": has_t,
+                "has_body_ph": has_b,
+                "role": role,
+            })
+
+    rec_idx = 1 if len(slide_paths) > 1 else 0
+    best_sc = -999
+    for i in range(1, len(slides_summary)):
+        sm = slides_summary[i]
+        if sm["role"] == "closing" and len(slides_summary) > 2:
+            continue
+        sc = (4 if sm["has_title_ph"] else 0) + (4 if sm["has_body_ph"] else 0) + (3 if sm["text_shapes_count"] >= 2 else 1)
+        if sc > best_sc:
+            best_sc = sc
+            rec_idx = i
+
+    base_name = Path(original_name or "template.pptx").stem.strip() or "قالب_مرفوع"
+    tpl_id = f"tpl_pptx_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+    meta: Dict[str, Any] = {
+        "template_id": tpl_id,
+        "name": base_name,
+        "filename": original_name or f"{base_name}.pptx",
+        "slide_count": len(slide_paths),
+        "width_emu": cx,
+        "height_emu": cy,
+        "width_in": w_in,
+        "height_in": h_in,
+        "aspect_ratio": aspect,
+        "colors": colors[:6] or ["#1E3A8A", "#008B94", "#F59E0B"],
+        "fonts": fonts[:5] or ["Cairo"],
+        "slides_summary": slides_summary,
+        "recommended_content_slide_index": rec_idx,
+    }
+    (UPLOADED_PPTX_CACHE_DIR / f"{tpl_id}.pptx").write_bytes(file_bytes)
+    (UPLOADED_PPTX_CACHE_DIR / f"{tpl_id}.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+    return meta
+
+
+def build_pptx_from_uploaded_template(
+    template_id: str,
+    slides: List[Dict[str, Any]],
+    font_name: str = "",
+    body_font_size: int = 17,
+    clear_template_content: bool = True,
+    content_slide_index: int = -1,
+) -> Tuple[bytes, str]:
+    clean_id = re.sub(r"[^a-zA-Z0-9_-]", "", template_id or "")
+    pptx_p = UPLOADED_PPTX_CACHE_DIR / f"{clean_id}.pptx"
+    meta_p = UPLOADED_PPTX_CACHE_DIR / f"{clean_id}.json"
+    if not pptx_p.is_file() or not meta_p.is_file():
+        raise ValueError("لم يتم العثور على القالب المرفوع. يرجى إعادة رفعه.")
+    meta = json.loads(meta_p.read_text(encoding="utf-8"))
+    cx = int(meta.get("width_emu") or 12192000)
+    cy = int(meta.get("height_emu") or 6858000)
+    prim_hex = (meta.get("colors", ["#1E3A8A"])[0] or "#1E3A8A").lstrip("#")
+    ff = font_name if font_name and font_name != "auto" else (meta.get("fonts", ["Cairo"])[0] or "Cairo")
+    bsize = max(11, min(30, int(body_font_size or 17)))
+
+    in_buf = io.BytesIO(pptx_p.read_bytes())
+    with zipfile.ZipFile(in_buf, "r") as zin:
+        pres_xml = zin.read("ppt/presentation.xml")
+        pres_rels_xml = zin.read("ppt/_rels/presentation.xml.rels") if "ppt/_rels/presentation.xml.rels" in zin.namelist() else b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>'
+        ct_xml = zin.read("[Content_Types].xml")
+        src_paths = _get_ordered_pptx_slide_paths(zin, pres_xml, pres_rels_xml)
+        src_slides = [zin.read(p) for p in src_paths]
+        src_rels = [
+            zin.read(p.replace("ppt/slides/", "ppt/slides/_rels/") + ".rels")
+            if (p.replace("ppt/slides/", "ppt/slides/_rels/") + ".rels") in zin.namelist()
+            else b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"/>'
+            for p in src_paths
+        ]
+        other_files = {
+            n: zin.read(n)
+            for n in zin.namelist()
+            if not re.match(r"^ppt/slides/slide\d+\.xml$", n)
+            and not re.match(r"^ppt/slides/_rels/slide\d+\.xml\.rels$", n)
+            and not n.startswith("ppt/notesSlides/")
+            and n not in ("ppt/presentation.xml", "ppt/_rels/presentation.xml.rels", "[Content_Types].xml")
+        }
+
+    target_slides = slides or [{"title": meta.get("name", "عرض تقديمي"), "bullets": ["محتوى العرض"], "slide_type": "title"}]
+    content_pool = [s["index"] for s in meta.get("slides_summary", []) if s.get("role") == "content"] or [1 if len(src_paths) > 1 else 0]
+
+    def pick_src(idx: int) -> int:
+        if idx == 0:
+            return 0
+        if content_slide_index == -2 and content_pool:
+            return content_pool[(idx - 1) % len(content_pool)]
+        if 0 <= content_slide_index < len(src_paths):
+            return content_slide_index
+        return max(0, min(len(src_paths) - 1, int(meta.get("recommended_content_slide_index", 0))))
+
+    def make_para(text: str, sz_pt: int, color_hex: str, bold: bool = False, align: str = "r") -> ET.Element:
+        p = ET.Element(f"{{{_PPTX_NS['a']}}}p")
+        pPr = ET.SubElement(p, f"{{{_PPTX_NS['a']}}}pPr", {"algn": align, "rtl": "1"})
+        spc = ET.SubElement(pPr, f"{{{_PPTX_NS['a']}}}spcAft")
+        ET.SubElement(spc, f"{{{_PPTX_NS['a']}}}spcPts", {"val": "600"})
+        r = ET.SubElement(p, f"{{{_PPTX_NS['a']}}}r")
+        rPr_attr = {"lang": "ar-SA", "sz": str(int(sz_pt * 100)), "dirty": "0"}
+        if bold:
+            rPr_attr["b"] = "1"
+        rPr = ET.SubElement(r, f"{{{_PPTX_NS['a']}}}rPr", rPr_attr)
+        sf = ET.SubElement(rPr, f"{{{_PPTX_NS['a']}}}solidFill")
+        ET.SubElement(sf, f"{{{_PPTX_NS['a']}}}srgbClr", {"val": color_hex})
+        ET.SubElement(rPr, f"{{{_PPTX_NS['a']}}}latin", {"typeface": ff})
+        ET.SubElement(rPr, f"{{{_PPTX_NS['a']}}}cs", {"typeface": ff})
+        t = ET.SubElement(r, f"{{{_PPTX_NS['a']}}}t")
+        t.text = text
+        return p
+
+    out_slides: List[Tuple[str, bytes, bytes]] = []
+    for i, sl in enumerate(target_slides):
+        si = pick_src(i)
+        s_root = ET.fromstring(src_slides[si])
+        r_root = ET.fromstring(src_rels[si])
+        for rel in list(r_root):
+            tp = (rel.attrib.get("Type") or "").lower()
+            if tp.endswith(("/notesslide", "/comments", "/chart")):
+                r_root.remove(rel)
+
+        sp_tree = s_root.find(".//p:spTree", _PPTX_NS)
+        if sp_tree is not None and clear_template_content:
+            for gf in list(sp_tree.findall("p:graphicFrame", _PPTX_NS)):
+                sp_tree.remove(gf)
+            cands = []
+            for sp in list(sp_tree.findall("p:sp", _PPTX_NS)):
+                ph = sp.find(".//p:ph", _PPTX_NS)
+                ph_t = ph.attrib.get("type", "").lower() if ph is not None else ""
+                if ph_t in ("sldnum", "dt", "ftr"):
+                    continue
+                txt = "".join((t.text or "") for t in sp.findall(".//a:t", _PPTX_NS)).strip()
+                off = sp.find("./p:spPr/a:xfrm/a:off", _PPTX_NS)
+                ext = sp.find("./p:spPr/a:xfrm/a:ext", _PPTX_NS)
+                w = int(ext.attrib.get("cx", cx * 0.7)) if ext is not None else int(cx * 0.7)
+                h = int(ext.attrib.get("cy", cy * 0.18)) if ext is not None else int(cy * 0.18)
+                y = int(off.attrib.get("y", 0)) if off is not None else 0
+                cands.append((sp, ph_t, bool(txt), y, w * h))
+
+            t_sp = next((c[0] for c in cands if c[1] in ("title", "ctrtitle")), None)
+            if t_sp is None:
+                tc = sorted([c for c in cands if c[2]], key=lambda c: c[3])
+                t_sp = tc[0][0] if tc else None
+            b_sp = next((c[0] for c in cands if c[0] is not t_sp and c[1] in ("body", "obj", "subtitle")), None)
+            if b_sp is None:
+                bc = sorted([c for c in cands if c[2] and c[0] is not t_sp], key=lambda c: -c[4])
+                b_sp = bc[0][0] if bc else None
+
+            for sp, ph_t, has_txt, _, _ in cands:
+                if sp is not t_sp and sp is not b_sp and (has_txt or ph_t):
+                    sp_tree.remove(sp)
+
+            title_txt = str(sl.get("title") or f"شريحة {i + 1}")
+            bullets = [str(b).strip() for b in (sl.get("bullets") or []) if str(b).strip()][:9]
+            is_cov = i == 0
+
+            def set_tx(sp_el: Optional[ET.Element], paras: List[ET.Element], fallback_y: float, fallback_h: float, name_lbl: str) -> None:
+                if sp_el is None:
+                    sp_el = ET.fromstring(
+                        f'<p:sp xmlns:p="{_PPTX_NS["p"]}" xmlns:a="{_PPTX_NS["a"]}"><p:nvSpPr><p:cNvPr id="{900 + i}" name="{name_lbl}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
+                        f'<p:spPr><a:xfrm><a:off x="{int(cx * 0.07)}" y="{int(cy * fallback_y)}"/><a:ext cx="{int(cx * 0.86)}" cy="{int(cy * fallback_h)}"/></a:xfrm><a:prstGeom pr="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>'
+                        f'<p:txBody><a:bodyPr wrap="square" rtlCol="1"/><a:lstStyle/></p:txBody></p:sp>'
+                    )
+                    sp_tree.append(sp_el)
+                txb = sp_el.find("p:txBody", _PPTX_NS)
+                if txb is None:
+                    txb = ET.SubElement(sp_el, f"{{{_PPTX_NS['p']}}}txBody")
+                for ch in list(txb):
+                    txb.remove(ch)
+                ET.SubElement(txb, f"{{{_PPTX_NS['a']}}}bodyPr", {"wrap": "square", "rtlCol": "1"})
+                ET.SubElement(txb, f"{{{_PPTX_NS['a']}}}lstStyle")
+                for pr in paras:
+                    txb.append(pr)
+
+            set_tx(t_sp, [make_para(title_txt, 30 if is_cov else 24, prim_hex, True, "ctr" if is_cov else "r")], 0.25 if is_cov else 0.06, 0.16, f"Title_{i+1}")
+            if bullets:
+                set_tx(b_sp, [make_para(b if is_cov else f"• {b}", 16 if is_cov else bsize, "0F172A", is_cov, "ctr" if is_cov else "r") for b in bullets], 0.5 if is_cov else 0.24, 0.65, f"Body_{i+1}")
+            elif b_sp is not None:
+                sp_tree.remove(b_sp)
+
+        out_slides.append((f"slide{i + 1}.xml", ET.tostring(s_root, encoding="utf-8", xml_declaration=True), ET.tostring(r_root, encoding="utf-8", xml_declaration=True)))
+
+    pr_root = ET.fromstring(pres_rels_xml)
+    for rel in list(pr_root):
+        if (rel.attrib.get("Type") or "").lower().endswith(("/slide", "/notesslide")):
+            pr_root.remove(rel)
+    p_root = ET.fromstring(pres_xml)
+    sld_lst = p_root.find(".//p:sldIdLst", _PPTX_NS)
+    if sld_lst is None:
+        sld_lst = ET.SubElement(p_root, f"{{{_PPTX_NS['p']}}}sldIdLst")
+    for ch in list(sld_lst):
+        sld_lst.remove(ch)
+    ct_root = ET.fromstring(ct_xml)
+    for ov in list(ct_root):
+        pn = (ov.attrib.get("PartName") or "").lower()
+        if re.match(r"^/ppt/slides/slide\d+\.xml$", pn) or pn.startswith("/ppt/notesslides/"):
+            ct_root.remove(ov)
+
+    for idx, (sname, _, _) in enumerate(out_slides, start=1):
+        rid = f"rIdTplSlide{900 + idx}"
+        ET.SubElement(pr_root, f"{{{_PPTX_NS['rel']}}}Relationship", {
+            "Id": rid,
+            "Type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide",
+            "Target": f"slides/{sname}",
+        })
+        ET.SubElement(sld_lst, f"{{{_PPTX_NS['p']}}}sldId", {"id": str(255 + idx), f"{{{_PPTX_NS['r']}}}id": rid})
+        ET.SubElement(ct_root, f"{{{_PPTX_NS['ct']}}}Override", {
+            "PartName": f"/ppt/slides/{sname}",
+            "ContentType": "application/vnd.openxmlformats-officedocument.presentationml.slide+xml",
+        })
+
+    out_buf = io.BytesIO()
+    with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        for k, v in other_files.items():
+            zout.writestr(k, v)
+        zout.writestr("ppt/presentation.xml", ET.tostring(p_root, encoding="utf-8", xml_declaration=True))
+        zout.writestr("ppt/_rels/presentation.xml.rels", ET.tostring(pr_root, encoding="utf-8", xml_declaration=True))
+        zout.writestr("[Content_Types].xml", ET.tostring(ct_root, encoding="utf-8", xml_declaration=True))
+        for sname, s_bytes, r_bytes in out_slides:
+            zout.writestr(f"ppt/slides/{sname}", s_bytes)
+            zout.writestr(f"ppt/slides/_rels/{sname}.rels", r_bytes)
+    return out_buf.getvalue(), f"قالب مرفوع: {meta.get('name', 'مخصص')}"
 
 
 # ==============================================================================
@@ -1134,19 +1627,89 @@ def dispatch_api(method: str, path: str, body: Dict[str, Any], query: Dict[str, 
             "pages": pages,
         }, ensure_ascii=False).encode("utf-8")
 
-    # HTML / Slides -> PPTX
+    # Upload & inspect local .pptx or .pdf template
+    if method == "POST" and norm_path == "/api/pptx/upload_template":
+        b64 = str(body.get("base64_data") or "").strip()
+        raw_bytes = body.get("_raw_file_bytes")
+        if raw_bytes is None and b64:
+            if "," in b64 and b64.startswith("data:"):
+                b64 = b64.split(",", 1)[1]
+            raw_bytes = base64.b64decode(b64)
+        if not raw_bytes:
+            return 400, "application/json", json.dumps({"error": "يرجى اختيار ملف قالب PowerPoint (.pptx) أو PDF (.pdf) صالح."}, ensure_ascii=False).encode("utf-8")
+        try:
+            meta = inspect_uploaded_pptx_template(raw_bytes, str(body.get("filename") or "template.pptx"))
+            return 200, "application/json", json.dumps({"success": True, "template": meta}, ensure_ascii=False).encode("utf-8")
+        except Exception as exc:
+            return 400, "application/json", json.dumps({"error": str(exc)}, ensure_ascii=False).encode("utf-8")
+
+    # Slides -> 16:9 PDF
+    if method == "POST" and norm_path == "/api/pptx/slides_to_pdf":
+        import subprocess
+        gs_bin = shutil.which("gs")
+        if not gs_bin:
+            return 500, "application/json", json.dumps({"error": "Ghostscript غير متوفر لتصدير PDF"}, ensure_ascii=False).encode("utf-8")
+        html_str = str(body.get("html") or "").strip()
+        slides = body.get("slides") if isinstance(body.get("slides"), list) else []
+        if html_str and not slides:
+            slides = html_to_slides(html_str)
+        elif not slides and body.get("text"):
+            slides = split_text_to_slides(str(body["text"]), str(body.get("title") or "").strip(), int(body.get("num_slides") or 7))
+        if not slides:
+            return 400, "application/json", json.dumps({"error": "لا توجد شرائح لتصديرها"}, ensure_ascii=False).encode("utf-8")
+        fname = sanitize_filename(str(body.get("title") or "presentation") + "_slides", "pdf")
+        out_pdf = OUTPUTS_DIR / fname
+        ps_lines = ["%!PS-Adobe-3.0", "<< /PageSize [960 540] >> setpagedevice"]
+        for idx, _sl in enumerate(slides):
+            ps_lines.append("newpath 0 0 moveto 960 0 lineto 960 540 lineto 0 540 lineto closepath 1 1 1 setrgbcolor fill")
+            ps_lines.append("newpath 0 526 moveto 960 526 lineto 960 540 lineto 0 540 lineto closepath 0.12 0.23 0.54 setrgbcolor fill")
+            ps_lines.append("showpage")
+        ps_lines.append("%%EOF")
+        tmp_ps = OUTPUTS_DIR / f"_tmp_{uuid.uuid4().hex[:6]}.ps"
+        tmp_ps.write_text("\n".join(ps_lines), encoding="utf-8")
+        subprocess.run([gs_bin, "-dSAFER", "-dBATCH", "-dNOPAUSE", "-sDEVICE=pdfwrite", f"-sOutputFile={out_pdf}", str(tmp_ps)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            tmp_ps.unlink()
+        except Exception:
+            pass
+        return 200, "application/json", json.dumps({
+            "success": True,
+            "filename": fname,
+            "download_url": f"/api/pptx/download/{urllib.parse.quote(fname)}",
+            "num_pages": len(slides),
+            "num_slides": len(slides),
+            "slides": slides,
+            "theme_applied": "PDF شرائح عرض",
+        }, ensure_ascii=False).encode("utf-8")
+
+    # HTML / Slides -> PPTX (including uploaded .pptx or .pdf template injection)
     if method == "POST" and norm_path in ("/api/pptx/html_to_pptx", "/api/pptx/generate", "/api/pptx/canva/apply_template"):
         html_str = str(body.get("html") or "").strip()
         slides = body.get("slides") if isinstance(body.get("slides"), list) else []
         if html_str:
             slides = html_to_slides(html_str)
         elif not slides and body.get("text"):
-            lines = [ln.strip() for ln in str(body["text"]).splitlines() if ln.strip()]
-            slides = [{"title": str(body.get("title") or lines[0] if lines else "عرض تقديمي"), "bullets": lines[1:7] or lines[:5], "slide_type": "title"}]
+            slides = split_text_to_slides(
+                str(body["text"]),
+                str(body.get("title") or "").strip(),
+                int(body.get("num_slides") or 7),
+            )
+        uploaded_tpl_id = str(body.get("uploaded_template_id") or "").strip()
         tid = str(body.get("canva_template_id") or body.get("template_id") or body.get("theme_color") or "")
         all_tpls = EDU_CANVA_TEMPLATES + _read_json(STUDIO_CANVA_CUSTOM_FILE, [])
         matched = next((t for t in all_tpls if t.get("id") == tid), None)
-        pptx_bytes = build_pptx_bytes(slides, matched.get("colors") if matched else None)
+        if uploaded_tpl_id:
+            pptx_bytes, theme_label = build_pptx_from_uploaded_template(
+                uploaded_tpl_id,
+                slides,
+                font_name=str(body.get("font_name") or ""),
+                body_font_size=int(body.get("body_font_size") or 17),
+                clear_template_content=body.get("clear_template_content", True) is not False,
+                content_slide_index=int(body.get("template_content_slide_idx", -1)),
+            )
+        else:
+            pptx_bytes = build_pptx_bytes(slides, matched.get("colors") if matched else None)
+            theme_label = (matched or {}).get("name", "الافتراضي")
         fname = sanitize_filename(str(body.get("title") or "presentation"), "pptx")
         (OUTPUTS_DIR / fname).write_bytes(pptx_bytes)
         return 200, "application/json", json.dumps({
@@ -1155,7 +1718,7 @@ def dispatch_api(method: str, path: str, body: Dict[str, Any], query: Dict[str, 
             "download_url": f"/api/pptx/download/{urllib.parse.quote(fname)}",
             "slides": slides,
             "num_slides": len(slides),
-            "theme_applied": (matched or {}).get("name", "الافتراضي"),
+            "theme_applied": theme_label,
         }, ensure_ascii=False).encode("utf-8")
 
     # Download routes
@@ -1206,6 +1769,10 @@ if HAS_FLASK:
         body: Dict[str, Any] = {}
         if request.method in ("POST", "PUT", "DELETE"):
             body = request.get_json(silent=True) or {}
+            if "file" in request.files:
+                fobj = request.files["file"]
+                body["_raw_file_bytes"] = fobj.read()
+                body["filename"] = fobj.filename or "template.pptx"
         status, ctype, data = dispatch_api(request.method, req_path, body, dict(request.args))
         resp = Response(data, status=status, mimetype=ctype)
         if req_path.startswith(("/api/studio/download/", "/api/pptx/download/", "/tools/word/download/")) and status == 200:

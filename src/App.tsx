@@ -657,7 +657,7 @@ export default function App() {
               type="button"
               id="btnQuickPresentationCreator"
               onClick={() => openTool(PRESENTATION_STUDIO_TOOL, '/presentation_studio?tab=text')}
-              title="إنشاء عروض .pptx ومستندات .docx · تحويل PDF و HTML إلى Word و Excel و PowerPoint وفيديو MP4 · قوالب كانفا وحسابات Google · تحليل وتحديث .pptx + مراقبة السرعة عبر Recharts"
+              title="إنشاء عروض .pptx ومستندات .docx · تحويل PDF و HTML إلى Word و Excel و PowerPoint وفيديو MP4 · قوالب كانفا وحسابات Google · تحليل وتحديث .pptx"
               className="w-full py-3.5 px-5 rounded-xl text-white font-extrabold text-sm shadow-sm flex items-center justify-center gap-2.5 transition-opacity hover:opacity-95 cursor-pointer"
               style={{ background: 'linear-gradient(135deg, #d24726, #991b1b)' }}
             >
