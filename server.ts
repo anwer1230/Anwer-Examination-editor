@@ -1586,6 +1586,7 @@ async function startServer() {
       const slides: SlideItem[] = parsed.slides;
 
       const themeColor = String(body.canva_template_id || body.theme_color || 'blue');
+      const preserveHtmlTheme = Boolean(body.preserve_html_theme || themeColor === 'html_native');
       const customTemplates = getAllStudioCanvaTemplates(body.canva_template_data);
       const matchedTpl = customTemplates.find((t) => t.id === themeColor);
       const rawCover = body.cover_data && typeof body.cover_data === 'object' ? body.cover_data : null;
@@ -1612,6 +1613,8 @@ async function startServer() {
         bodyFontSize: Number(body.body_font_size || 22) || 22,
         filenamePrefix: title,
         layoutOverride: matchedTpl?.layout,
+        htmlTheme: parsed.htmlTheme,
+        preserveHtmlTheme,
       });
 
       const elapsed = Math.max(20, Date.now() - t0);
@@ -1845,12 +1848,14 @@ async function startServer() {
     let title = String(body.title || tpl?.name || 'عرض احترافي').trim();
     const text = String(body.text || '').trim();
     let slides: SlideItem[] = Array.isArray(body.slides) ? body.slides : [];
+    let parsedHtmlTheme: ReturnType<typeof parseHtmlToSlides>['htmlTheme'] = null;
     const t0 = Date.now();
     let provider = 'Canva Design Engine';
 
     if (htmlCode) {
       const parsedHtml = parseHtmlToSlides(htmlCode, body.title ? String(body.title) : undefined);
       slides = parsedHtml.slides;
+      parsedHtmlTheme = parsedHtml.htmlTheme || null;
       if (!body.title && parsedHtml.title) title = parsedHtml.title;
       provider = 'محرك HTML + Canva السريع';
     } else if (!slides.length) {
@@ -1914,6 +1919,8 @@ async function startServer() {
       bodyFontSize: Number(body.body_font_size || 22) || 22,
       filenamePrefix: title,
       layoutOverride: tpl?.layout,
+      htmlTheme: parsedHtmlTheme,
+      preserveHtmlTheme: Boolean(body.preserve_html_theme || templateId === 'html_native'),
     });
 
     const elapsed = Math.max(30, Date.now() - t0);
@@ -2149,6 +2156,7 @@ async function startServer() {
         filenamePrefix: fname,
         title: parsed.title,
         sections: parsed.sections,
+        blocks: parsed.blocks,
         fontFamily: String(body.font_family || 'Cairo').trim() || 'Cairo',
         fontSizePt: Number(body.font_size || 12) || 12,
         marginInches: Number(body.margin || 1.0) || 1.0,

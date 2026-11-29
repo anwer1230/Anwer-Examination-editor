@@ -759,9 +759,12 @@
                           <i class="fas fa-globe text-primary"></i>
                           <strong class="small">معاينة HTML الحية</strong>
                           <div class="form-check form-switch m-0 ms-2">
-                            <input class="form-check-input" type="checkbox" id="pptxHtmlCanvaPreviewToggle" checked onchange="pptxPreviewHtml()">
-                            <label class="form-check-label small fw-bold text-primary" for="pptxHtmlCanvaPreviewToggle">معاينة بهوية قالب كانفا المختار</label>
+                            <input class="form-check-input" type="checkbox" id="pptxHtmlCanvaPreviewToggle" checked onchange="studioToggleHtmlCanvaPreview()">
+                            <label class="form-check-label small fw-bold text-primary" for="pptxHtmlCanvaPreviewToggle">تطبيق هوية قالب كانفا المختار</label>
                           </div>
+                          <button type="button" id="studioUseNativeHtmlBtn" class="btn btn-outline-dark btn-sm py-0 px-2 fw-bold" style="font-size:0.72rem;" onclick="studioUseNativeHtmlTheme()">
+                            <i class="fas fa-palette me-1"></i>الألوان الأصلية للكود
+                          </button>
                           <span id="pptxHtmlActiveCanvaChip" class="badge bg-info text-dark" style="font-size:0.7rem;">القالب: أزرق احترافي</span>
                           <span id="pptxHtmlFrameStatus" class="ms-auto badge bg-success" style="font-size:0.7rem">✓ معاينة فورية جاهزة</span>
                         </div>
@@ -1291,6 +1294,7 @@
     </style>
 
     <script src="/static/js/recharts_pipeline.js"></script>
+    <script src="/static/js/local_html_converter.js"></script>
     <script>
       /* ===== منشئ ومنسق العروض التقديمية (PowerPoint + Canva + AI Analyzer) ===== */
       let _pptxSelectedTheme = 'blue';
@@ -1312,6 +1316,7 @@
       let _pptxCanvaLoadedOnce = false;
       let _pptxGoogleAccountsLoaded = false;
       let _studioDocsCanvaCat = 'all';
+      let _pptxHtmlPreserveOriginal = false;
       let _studioPipelineHistory = [];
       let _studioPipelineState = {
         operation: 'جاهز لتحليل وإنشاء المستندات والعروض',
@@ -1465,6 +1470,9 @@
       function pptxSelectTheme(themeId, label, swatchColor) {
         _pptxSelectedTheme = themeId || 'blue';
         _pptxSelectedThemeLabel = label || themeId || 'أزرق احترافي';
+        if (_pptxSelectedTheme !== 'html_native') {
+          _pptxHtmlPreserveOriginal = false;
+        }
         document.querySelectorAll('.pptx-theme-btn').forEach(b => {
           const isMatch = b.dataset.theme === _pptxSelectedTheme;
           b.style.borderWidth = isMatch ? '3px' : '2px';
@@ -1477,7 +1485,9 @@
 
         const chip = document.getElementById('pptxHtmlActiveCanvaChip');
         if (chip) {
-          chip.textContent = `القالب: ${_pptxSelectedThemeLabel}`;
+          chip.textContent = _pptxHtmlPreserveOriginal
+            ? 'التصميم الأصلي للكود'
+            : `القالب: ${_pptxSelectedThemeLabel}`;
           if (swatchColor) {
             chip.style.background = swatchColor;
             chip.style.color = '#ffffff';
@@ -1489,6 +1499,38 @@
         if (previewArea && previewArea.style.display !== 'none' && toggleEl && toggleEl.checked && htmlEl && (htmlEl.value || '').trim()) {
           pptxPreviewHtml();
         }
+      }
+
+      function studioUseNativeHtmlTheme() {
+        _pptxHtmlPreserveOriginal = true;
+        const toggleEl = document.getElementById('pptxHtmlCanvaPreviewToggle');
+        if (toggleEl) toggleEl.checked = false;
+        const chip = document.getElementById('pptxHtmlActiveCanvaChip');
+        if (chip) {
+          chip.textContent = 'الألوان والتصميم الأصلي للكود';
+          chip.style.background = '#a0522d';
+          chip.style.color = '#ffffff';
+        }
+        const html = (document.getElementById('pptxHtmlCode')?.value || '').trim();
+        if (html) pptxPreviewHtml();
+        pptxShowToast('🎨 تم تفعيل الحفاظ على الألوان والتصميم الأصلي للكود عند المعاينة والتصدير.', false);
+      }
+
+      function studioToggleHtmlCanvaPreview() {
+        const toggleEl = document.getElementById('pptxHtmlCanvaPreviewToggle');
+        _pptxHtmlPreserveOriginal = !(toggleEl && toggleEl.checked);
+        const chip = document.getElementById('pptxHtmlActiveCanvaChip');
+        if (chip) {
+          if (_pptxHtmlPreserveOriginal) {
+            chip.textContent = 'الألوان والتصميم الأصلي للكود';
+            chip.style.background = '#a0522d';
+            chip.style.color = '#ffffff';
+          } else {
+            chip.textContent = `القالب: ${_pptxSelectedThemeLabel}`;
+          }
+        }
+        const html = (document.getElementById('pptxHtmlCode')?.value || '').trim();
+        if (html) pptxPreviewHtml();
       }
 
       document.addEventListener('DOMContentLoaded', function() {
@@ -1671,10 +1713,23 @@
           html, body { background: ${bg} !important; color: ${textDark} !important; font-family: '${fontChoice}', 'Cairo', 'Tajawal', sans-serif !important; direction: rtl; }
           body { margin: 0; padding: 14px !important; border-top: 8px solid ${p}; border-bottom: 5px solid ${a}; }
           h1, h2, h3 { color: ${p} !important; border-right: 4px solid ${a}; padding-right: 10px; }
+          .slide { background: ${cardBg} !important; border-top-color: ${p} !important; border-color: ${a} !important; }
+          .slide.cover { background: linear-gradient(135deg, ${s}, ${p}) !important; color: #ffffff !important; border-top-color: ${a} !important; }
+          .slide.cover h1, .slide.cover h2, .slide.cover h3 { color: #ffffff !important; border-right: none !important; padding-right: 0 !important; }
+          .slide.cover h3 { color: ${a} !important; }
+          .slide.cover i.main-icon, .student-info span { color: ${a} !important; }
+          .slide-header { border-bottom-color: ${a} !important; }
+          .slide-header i { color: ${p} !important; background: ${bg} !important; border: 1.5px solid ${a}; }
+          .slide-header h2 { color: ${p} !important; border-right: none !important; padding-right: 0 !important; }
+          .slide-content { color: ${textDark} !important; }
+          .slide-content li i { color: ${a} !important; }
+          .url-label { background: ${p} !important; color: #ffffff !important; }
+          .url-line { background: ${a} !important; }
+          .slide-footer { color: ${p} !important; border-top-color: ${a} !important; }
           table { border-collapse: collapse !important; width: 100%; background: ${cardBg}; }
           th { background: ${p} !important; color: #ffffff !important; border-color: ${s} !important; }
           td { border-color: #cbd5e1 !important; }
-          .card, section, .slide, .canva-card-box { border-color: ${a} !important; }
+          .card, section, .canva-card-box { border-color: ${a} !important; }
         </style>`;
         const banner = `<div style="background:linear-gradient(135deg,${p},${s});color:#fff;padding:8px 14px;border-radius:10px;border-right:5px solid ${a};margin-bottom:12px;display:flex;align-items:center;justify-content:space-between;font-family:'${fontChoice}','Cairo',sans-serif;font-size:12px;font-weight:700;">
           <span>🎨 معاينة تطبيق قالب: ${_pptxEsc(tpl.name || _pptxSelectedThemeLabel)}</span>
@@ -1875,6 +1930,17 @@
           pptxShowError('لا يوجد ملف مُنشأ بعد. اضغط على زر البدء أو التصدير أولاً.');
           return;
         }
+        if (_pptxLastDownloadUrl.startsWith('blob:')) {
+          const a = document.createElement('a');
+          a.style.display = 'none';
+          a.href = _pptxLastDownloadUrl;
+          a.download = _pptxLastFilename || 'document';
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(() => { try { document.body.removeChild(a); } catch(_) {} }, 800);
+          pptxShowToast(`📥 تم تحميل الملف محلياً فوراً: ${_pptxLastFilename || 'document'}`, true);
+          return;
+        }
         const btn = document.getElementById('pptxDownloadBtn');
         const origHtml = btn ? btn.innerHTML : '';
         if (btn) {
@@ -1998,9 +2064,10 @@
           const payload = htmlTabActive ? {
             html: htmlCode,
             title: title || (document.getElementById('studioHtmlFilename')?.value || '').trim(),
-            theme_color: _pptxSelectedTheme,
-            canva_template_id: _pptxSelectedTheme,
-            canva_template_data: selectedTpl || undefined,
+            theme_color: _pptxHtmlPreserveOriginal ? 'html_native' : _pptxSelectedTheme,
+            canva_template_id: _pptxHtmlPreserveOriginal ? undefined : _pptxSelectedTheme,
+            canva_template_data: _pptxHtmlPreserveOriginal ? undefined : (selectedTpl || undefined),
+            preserve_html_theme: Boolean(_pptxHtmlPreserveOriginal),
             font_name: document.getElementById('pptxFontName')?.value || '',
             body_font_size: parseInt(document.getElementById('pptxFontSize')?.value || '22', 10) || 22,
             fetch_links: false,
@@ -2339,22 +2406,65 @@
         }
         const btn = document.getElementById('studioHtmlToWordBtn');
         const orig = btn ? btn.innerHTML : '';
-        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>جاري تصدير Word...'; }
+        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-bolt fa-spin me-1"></i>تحويل محلي فوري...'; }
         const prog = document.getElementById('pptxProgress');
         const progTxt = document.getElementById('pptxProgressText');
         if (prog) prog.style.display = 'block';
-        if (progTxt) progTxt.innerHTML = '<i class="fas fa-file-word fa-spin me-1"></i>جاري تحويل HTML والرسوم إلى مستند Word حقيقي...';
-        studioPipelineStart('تحويل HTML إلى Word (.docx)...', 1);
+        if (progTxt) progTxt.innerHTML = '<i class="fas fa-bolt me-1 text-primary"></i>جاري تحويل HTML محلياً إلى Word (.docx) بأقصى سرعة ودقة...';
+        studioPipelineStart('تحويل HTML المحلي السريع إلى Word (.docx)...', 2);
 
         try {
-          html = await studioPrepareHtmlWithCharts(html);
+          if (html.includes('Chart(') || html.includes('<canvas')) {
+            html = await studioPrepareHtmlWithCharts(html);
+          }
+          const filename = (document.getElementById('studioHtmlFilename').value || 'document').trim() || 'document';
+          const fontFamily = document.getElementById('studioHtmlWordFont').value || 'Cairo';
+          const fontSizePt = parseFloat(document.getElementById('studioHtmlWordSize').value || '12') || 12;
+          const marginInches = parseFloat(document.getElementById('studioHtmlWordMargin').value || '1.0') || 1.0;
+          const rtl = document.getElementById('studioHtmlWordRtl').checked;
+
+          if (window.LocalHtmlConverter && typeof window.LocalHtmlConverter.convertHtmlToWordBlob === 'function') {
+            const out = window.LocalHtmlConverter.convertHtmlToWordBlob(html, {
+              filename,
+              fontFamily,
+              fontSizePt,
+              marginInches,
+              rtl,
+            });
+            const blobUrl = window.LocalHtmlConverter.triggerInstantDownload(out.blob, out.filename);
+            const ms = Math.max(2, out.elapsedMs);
+            pptxRenderResultAndSlides({
+              success: true,
+              filename: out.filename,
+              download_url: blobUrl,
+              pages: out.pagesEst,
+              pipeline_metrics: {
+                operation: `تحويل محلي فوري HTML ← Word (${out.blocksCount} عنصر / ${out.tablesCount} جدول)`,
+                provider: 'محرك Word المحلي السريع (داخل المتصفح)',
+                status: 'done',
+                total_ms: ms,
+                word_count: out.wordCount,
+                words_per_sec: Math.round((out.wordCount || 1) / (ms / 1000)),
+                items_count: out.blocksCount,
+                stages: [
+                  { key: 'extract', stage: '1. قراءة DOM والألوان محلياً', shortName: 'DOM', duration_ms: Math.max(1, Math.round(ms * 0.3)) },
+                  { key: 'ai', stage: '2. تنسيق النصوص العربية RTL', shortName: 'RTL', duration_ms: Math.max(1, Math.round(ms * 0.25)) },
+                  { key: 'charts', stage: '3. بناء الجداول والصور', shortName: 'الجداول', duration_ms: Math.max(1, Math.round(ms * 0.25)) },
+                  { key: 'render', stage: '4. إخراج DOCX وتحميل فوري', shortName: 'DOCX', duration_ms: Math.max(1, Math.round(ms * 0.2)) },
+                ],
+              },
+            });
+            pptxShowToast(`⚡ تم إخراج وتحميل ملف Word محلياً خلال ${ms}ms: ${out.filename}`, true);
+            return;
+          }
+
           const payload = {
             html,
-            filename: (document.getElementById('studioHtmlFilename').value || 'document').trim() || 'document',
-            font_family: document.getElementById('studioHtmlWordFont').value || 'Cairo',
-            font_size: parseFloat(document.getElementById('studioHtmlWordSize').value || '12') || 12,
-            margin: parseFloat(document.getElementById('studioHtmlWordMargin').value || '1.0') || 1.0,
-            rtl: document.getElementById('studioHtmlWordRtl').checked,
+            filename,
+            font_family: fontFamily,
+            font_size: fontSizePt,
+            margin: marginInches,
+            rtl,
             smart_draw: document.getElementById('studioHtmlSmartDraw').checked,
           };
           const res = await fetch('/api/studio/html_to_word', {
@@ -2383,10 +2493,39 @@
         }
         const btn = document.getElementById('studioHtmlToExcelBtn');
         const orig = btn ? btn.innerHTML : '';
-        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>جاري تصدير Excel...'; }
-        studioPipelineStart('تحويل HTML إلى Excel (.xlsx)...', 2);
+        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-bolt fa-spin me-1"></i>تحويل محلي فوري...'; }
+        studioPipelineStart('تحويل HTML المحلي السريع إلى Excel (.xlsx)...', 2);
         try {
           const filename = (document.getElementById('studioHtmlFilename').value || 'document').trim() || 'document';
+          if (window.LocalHtmlConverter && typeof window.LocalHtmlConverter.convertHtmlToExcelBlob === 'function') {
+            const out = window.LocalHtmlConverter.convertHtmlToExcelBlob(html, { filename });
+            const blobUrl = window.LocalHtmlConverter.triggerInstantDownload(out.blob, out.filename);
+            const ms = Math.max(2, out.elapsedMs);
+            pptxRenderResultAndSlides({
+              success: true,
+              filename: out.filename,
+              download_url: blobUrl,
+              tables_count: out.sheetsCount,
+              pipeline_metrics: {
+                operation: `تحويل محلي فوري HTML ← Excel (${out.sheetsCount} ورقة / ${out.rowsCount} صف)`,
+                provider: 'محرك Excel المحلي السريع (داخل المتصفح)',
+                status: 'done',
+                total_ms: ms,
+                word_count: out.wordCount,
+                words_per_sec: Math.round((out.wordCount || 1) / (ms / 1000)),
+                items_count: out.sheetsCount,
+                stages: [
+                  { key: 'extract', stage: '1. تحليل الجداول والدمج محلياً', shortName: 'الجداول', duration_ms: Math.max(1, Math.round(ms * 0.3)) },
+                  { key: 'ai', stage: '2. ضبط الأرقام والألوان RTL', shortName: 'الأرقام', duration_ms: Math.max(1, Math.round(ms * 0.25)) },
+                  { key: 'charts', stage: '3. ضبط عرض الأعمدة والأوراق', shortName: 'الأعمدة', duration_ms: Math.max(1, Math.round(ms * 0.25)) },
+                  { key: 'render', stage: '4. إخراج XLSX وتحميل فوري', shortName: 'XLSX', duration_ms: Math.max(1, Math.round(ms * 0.2)) },
+                ],
+              },
+            });
+            pptxShowToast(`⚡ تم إخراج وتحميل ملف Excel محلياً خلال ${ms}ms: ${out.filename}`, true);
+            return;
+          }
+
           const res = await fetch('/api/studio/html_to_excel', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -3335,6 +3474,7 @@
       function pptxPreviewCanvaOnHtml(templateId) {
         const tpl = _pptxCanvaTemplates.find(x => x.id === templateId);
         if (!tpl) return;
+        _pptxHtmlPreserveOriginal = false;
         _pptxPreviewCanvaId = tpl.id;
         const swatch = (tpl.colors && tpl.colors.primary) || '#0f766e';
         const toggleEl = document.getElementById('pptxHtmlCanvaPreviewToggle');
@@ -3620,6 +3760,7 @@
 
           let d;
           if (shouldUseHtml) {
+            _pptxHtmlPreserveOriginal = false;
             const preparedHtml = (htmlRaw.includes('Chart(') || htmlRaw.includes('<canvas'))
               ? await studioPrepareHtmlWithCharts(htmlRaw)
               : htmlRaw;
@@ -3632,6 +3773,7 @@
                 theme_color: targetId,
                 canva_template_id: targetId,
                 canva_template_data: tpl || undefined,
+                preserve_html_theme: false,
                 font_name: document.getElementById('pptxFontName')?.value || '',
                 body_font_size: parseInt(document.getElementById('pptxFontSize')?.value || '22', 10) || 22,
                 fetch_links: false,

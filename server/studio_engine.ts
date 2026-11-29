@@ -8,8 +8,10 @@ import {
   BorderStyle,
   Document,
   HeadingLevel,
+  ImageRun,
   Packer,
   Paragraph,
+  ShadingType,
   Table,
   TableCell,
   TableRow,
@@ -24,11 +26,37 @@ import { GoogleGenAI } from '@google/genai';
 
 const execFileAsync = promisify(execFile);
 
+export interface SlideDiagram {
+  kind: 'dns' | 'url' | 'html_element';
+  headerText?: string;
+  urlText?: string;
+  nodes?: Array<{ label: string; icon?: string; color?: string; bg?: string }>;
+  footerLeft?: string;
+  footerRight?: string;
+}
+
+export interface HtmlExtractedTheme {
+  name: string;
+  colors: ThemeColors;
+  fontName: string;
+  coverSubtitleColor?: string;
+  iconBg?: string;
+  iconColor?: string;
+  bulletIconColor?: string;
+  footerColor?: string;
+  borderTopColor?: string;
+}
+
 export interface SlideItem {
   title: string;
   bullets: string[];
   slide_type?: string;
   subtitle?: string;
+  icon?: string;
+  footer_left?: string;
+  footer_number?: string;
+  cover_meta?: string[];
+  diagram?: SlideDiagram;
   image_data?: string;
   table_data?: string[][];
   chart_type?: string;
@@ -594,6 +622,265 @@ ${cleanText.slice(0, 12000)}`;
   return { slides, provider: 'المعالج الذكي المحلي' };
 }
 
+function renderSlideDiagram(
+  pptx: PptxGenJS,
+  slide: PptxGenJS.Slide,
+  diagram: SlideDiagram,
+  c: ThemeColors,
+  fontFace: string,
+  preserveNativeColors: boolean,
+  yTop: number,
+  heightAvail: number
+) {
+  const boxBg = preserveNativeColors ? 'F8F9FA' : stripHash(c.card_bg);
+  const boxBorder = preserveNativeColors ? 'E2E8F0' : stripHash(c.accent);
+  const primaryHex = stripHash(c.primary);
+  const accentHex = stripHash(c.accent);
+  const darkHex = stripHash(c.text_dark);
+
+  // Outer .visual-box
+  slide.addShape(pptx.ShapeType.roundRect, {
+    x: 0.5,
+    y: yTop,
+    w: 9.0,
+    h: heightAvail,
+    fill: { color: boxBg },
+    line: { color: boxBorder, width: 1 },
+  });
+
+  if (diagram.kind === 'dns' && Array.isArray(diagram.nodes) && diagram.nodes.length > 0) {
+    const nodes = diagram.nodes.slice(0, 5);
+    const count = nodes.length;
+    const nodeW = 1.55;
+    const arrowW = 0.55;
+    const totalW = count * nodeW + Math.max(0, count - 1) * arrowW;
+    const startX = (10 - totalW) / 2;
+    const nodeY = yTop + Math.max(0.25, (heightAvail - 1.55) / 2);
+
+    nodes.forEach((nd, i) => {
+      const nx = startX + i * (nodeW + arrowW);
+      const nBg = preserveNativeColors && nd.bg ? stripHash(nd.bg) : stripHash(c.bg);
+      const nCol = preserveNativeColors && nd.color ? stripHash(nd.color) : primaryHex;
+      slide.addShape(pptx.ShapeType.roundRect, {
+        x: nx + 0.25,
+        y: nodeY,
+        w: 1.05,
+        h: 0.95,
+        fill: { color: nBg },
+        line: { color: nCol, width: 1.2 },
+      });
+      slide.addText(nd.icon || '🖥️', {
+        x: nx + 0.25,
+        y: nodeY + 0.14,
+        w: 1.05,
+        h: 0.68,
+        fontSize: 24,
+        color: nCol,
+        align: 'center',
+        valign: 'middle',
+      });
+      slide.addText(nd.label || '', {
+        x: nx - 0.08,
+        y: nodeY + 1.02,
+        w: nodeW + 0.16,
+        h: 0.42,
+        fontSize: 11.5,
+        bold: true,
+        color: darkHex,
+        fontFace,
+        align: 'center',
+        rtlMode: false,
+      });
+      if (i < count - 1) {
+        const ax = nx + nodeW + 0.04;
+        slide.addText(i === count - 2 ? '→' : '⇄', {
+          x: ax,
+          y: nodeY + 0.22,
+          w: arrowW - 0.08,
+          h: 0.5,
+          fontSize: 22,
+          bold: true,
+          color: preserveNativeColors ? 'E67E22' : accentHex,
+          align: 'center',
+        });
+      }
+    });
+    return;
+  }
+
+  if (diagram.kind === 'url') {
+    const urlStr = diagram.urlText || 'http://www.example.com/path/page.html';
+    slide.addShape(pptx.ShapeType.roundRect, {
+      x: 1.15,
+      y: yTop + 0.22,
+      w: 7.7,
+      h: 0.54,
+      fill: { color: 'FFFFFF' },
+      line: { color: primaryHex, width: 1 },
+    });
+    slide.addText(urlStr, {
+      x: 1.25,
+      y: yTop + 0.26,
+      w: 7.5,
+      h: 0.46,
+      fontSize: 15,
+      bold: true,
+      color: darkHex,
+      fontFace: 'Courier New',
+      align: 'center',
+      valign: 'middle',
+      rtlMode: false,
+    });
+
+    const parts = (diagram.nodes || []).slice(0, 5);
+    const pCount = parts.length || 4;
+    const pillW = 1.65;
+    const gap = 0.22;
+    const totalW = pCount * pillW + (pCount - 1) * gap;
+    const startX = (10 - totalW) / 2;
+    const lineY = yTop + 0.82;
+    const pillY = lineY + 0.38;
+
+    parts.forEach((pt, i) => {
+      const px = startX + i * (pillW + gap);
+      slide.addShape(pptx.ShapeType.rect, {
+        x: px + pillW / 2 - 0.02,
+        y: lineY,
+        w: 0.04,
+        h: 0.34,
+        fill: { color: primaryHex },
+      });
+      slide.addShape(pptx.ShapeType.roundRect, {
+        x: px,
+        y: pillY,
+        w: pillW,
+        h: 0.46,
+        fill: { color: primaryHex },
+      });
+      slide.addText(pt.label || '', {
+        x: px + 0.05,
+        y: pillY + 0.04,
+        w: pillW - 0.1,
+        h: 0.38,
+        fontSize: 11.5,
+        bold: true,
+        color: 'FFFFFF',
+        fontFace,
+        align: 'center',
+        valign: 'middle',
+        rtlMode: false,
+      });
+    });
+    return;
+  }
+
+  if (diagram.kind === 'html_element') {
+    slide.addShape(pptx.ShapeType.roundRect, {
+      x: 1.05,
+      y: yTop + 0.18,
+      w: 7.9,
+      h: Math.max(1.5, heightAvail - 0.36),
+      fill: { color: 'FFFFFF' },
+      line: { color: 'CBD5E1', width: 1 },
+    });
+    slide.addText(diagram.headerText || 'HTML Element', {
+      x: 1.2,
+      y: yTop + 0.26,
+      w: 7.6,
+      h: 0.35,
+      fontSize: 13,
+      bold: true,
+      color: '555555',
+      align: 'center',
+      rtlMode: false,
+    });
+    const tags = diagram.nodes || [];
+    const tagStart = tags[0]?.label || '<p class="foo">';
+    const innerContent = tags[1]?.label || 'This is a paragraph.';
+    const tagEnd = tags[2]?.label || '</p>';
+    const rowY = yTop + 0.72;
+    const pillFill = preserveNativeColors ? 'FFE0B2' : stripHash(c.bg);
+    const pillText = preserveNativeColors ? 'E65100' : primaryHex;
+
+    slide.addShape(pptx.ShapeType.roundRect, {
+      x: 1.45,
+      y: rowY,
+      w: 2.15,
+      h: 0.46,
+      fill: { color: pillFill },
+      line: { color: pillText, width: 0.8 },
+    });
+    slide.addText(tagStart, {
+      x: 1.48,
+      y: rowY + 0.04,
+      w: 2.09,
+      h: 0.38,
+      fontSize: 12.5,
+      bold: true,
+      color: pillText,
+      fontFace: 'Courier New',
+      align: 'center',
+      valign: 'middle',
+      rtlMode: false,
+    });
+    slide.addText(innerContent, {
+      x: 3.7,
+      y: rowY + 0.04,
+      w: 2.95,
+      h: 0.38,
+      fontSize: 13.5,
+      color: '333333',
+      fontFace: 'Courier New',
+      align: 'center',
+      valign: 'middle',
+      rtlMode: false,
+    });
+    slide.addShape(pptx.ShapeType.roundRect, {
+      x: 6.75,
+      y: rowY,
+      w: 1.75,
+      h: 0.46,
+      fill: { color: pillFill },
+      line: { color: pillText, width: 0.8 },
+    });
+    slide.addText(tagEnd, {
+      x: 6.78,
+      y: rowY + 0.04,
+      w: 1.69,
+      h: 0.38,
+      fontSize: 12.5,
+      bold: true,
+      color: pillText,
+      fontFace: 'Courier New',
+      align: 'center',
+      valign: 'middle',
+      rtlMode: false,
+    });
+    slide.addText(diagram.footerLeft || 'Start Tag', {
+      x: 1.45,
+      y: rowY + 0.56,
+      w: 2.15,
+      h: 0.34,
+      fontSize: 11.5,
+      bold: true,
+      color: preserveNativeColors ? 'E74C3C' : accentHex,
+      align: 'center',
+      rtlMode: false,
+    });
+    slide.addText(diagram.footerRight || 'End Tag', {
+      x: 6.75,
+      y: rowY + 0.56,
+      w: 1.75,
+      h: 0.34,
+      fontSize: 11.5,
+      bold: true,
+      color: preserveNativeColors ? 'E74C3C' : accentHex,
+      align: 'center',
+      rtlMode: false,
+    });
+  }
+}
+
 export async function buildPptxFile(params: {
   outputDir: string;
   slides: SlideItem[];
@@ -605,6 +892,8 @@ export async function buildPptxFile(params: {
   bodyFontSize?: number;
   filenamePrefix?: string;
   layoutOverride?: string;
+  htmlTheme?: HtmlExtractedTheme | null;
+  preserveHtmlTheme?: boolean;
 }): Promise<{ filename: string; filePath: string; themeName: string; layout: string }> {
   fs.mkdirSync(params.outputDir, { recursive: true });
   const PptxCtor = (PptxGenJS as unknown as { default?: typeof PptxGenJS }).default || PptxGenJS;
@@ -612,28 +901,55 @@ export async function buildPptxFile(params: {
   pptx.layout = 'LAYOUT_16x9';
   pptx.rtlMode = true;
 
-  const resolved = resolveColors(params.themeColor, params.customTemplates || []);
+  const useNativeHtml = Boolean(
+    params.htmlTheme && (params.preserveHtmlTheme || params.themeColor === 'html_native')
+  );
+  const resolved = useNativeHtml && params.htmlTheme
+    ? {
+        name: params.htmlTheme.name || 'التصميم الأصلي للكود',
+        colors: params.htmlTheme.colors,
+        fontName: params.htmlTheme.fontName || 'Cairo',
+        layout: 'html_native',
+      }
+    : resolveColors(params.themeColor, params.customTemplates || []);
   const c = resolved.colors;
-  const layout = params.layoutOverride || resolved.layout || 'modern_card';
+  const layout = useNativeHtml ? 'html_native' : (params.layoutOverride || resolved.layout || 'modern_card');
   const fontFace = params.fontName && params.fontName !== 'auto' ? params.fontName : resolved.fontName;
-  const bodySize = Math.max(12, Math.min(34, params.bodyFontSize || 20));
+  const bodySize = Math.max(12, Math.min(34, params.bodyFontSize || 18));
   const images = (params.templateImages || []).filter((img) => /^data:image\/(png|jpeg|jpg|webp|gif)/i.test(img));
 
   const cover = params.coverData || {};
   const hasCustomCover = Boolean(cover.org || cover.presenter || cover.subtitle || cover.date || cover.logo);
 
+  const isHtmlNative = layout === 'html_native';
   const isLuxuryFrame = layout === 'royal_double' || layout === 'botanical_frame';
   const isRibbon = layout === 'modern_ribbon' || layout === 'gradient_arch';
   const isStripe = layout === 'clean_stripe' || layout === 'split_accent';
   const isGeometric = layout === 'geometric_split';
   const isPastelOrCard = layout === 'modern_card' || layout === 'dark_pitch' || layout === 'pastel_card';
 
-  // Slide 1: Cover or Title (styled to match Canva template layout)
+  // Slide 1: Cover or Title (styled to match HTML native cover OR Canva template layout)
   const firstSlide = params.slides[0] || { title: params.filenamePrefix || 'عرض تقديمي', bullets: [] };
   const coverSlide = pptx.addSlide();
-  coverSlide.background = { color: stripHash(c.primary) };
+  coverSlide.background = { color: isHtmlNative ? stripHash(c.secondary) : stripHash(c.primary) };
 
-  if (isLuxuryFrame) {
+  if (isHtmlNative) {
+    // Rich warm gradient visual layers matching linear-gradient(135deg, #3e2723, #a0522d)
+    coverSlide.addShape(pptx.ShapeType.rect, {
+      x: 0,
+      y: 2.35,
+      w: 10,
+      h: 3.275,
+      fill: { color: stripHash(c.primary), transparency: 35 },
+    });
+    coverSlide.addShape(pptx.ShapeType.rect, {
+      x: 0,
+      y: 4.1,
+      w: 10,
+      h: 1.525,
+      fill: { color: stripHash(c.primary), transparency: 15 },
+    });
+  } else if (isLuxuryFrame) {
     coverSlide.addShape(pptx.ShapeType.rect, {
       x: 0.25,
       y: 0.22,
@@ -697,15 +1013,26 @@ export async function buildPptxFile(params: {
     } catch {
       // ignore invalid image data
     }
+  } else if (firstSlide.icon) {
+    coverSlide.addText(firstSlide.icon, {
+      x: 4.3,
+      y: 0.34,
+      w: 1.4,
+      h: 0.85,
+      fontSize: 42,
+      color: stripHash(c.accent),
+      align: 'center',
+      valign: 'middle',
+    });
   }
 
   if (cover.org || cover.logo) {
     coverSlide.addText(`${cover.logo ? cover.logo + ' ' : ''}${cover.org || ''}`.trim(), {
       x: 0.6,
-      y: 0.38,
+      y: 0.32,
       w: 8.65,
-      h: 0.55,
-      fontSize: 16,
+      h: 0.48,
+      fontSize: 15,
       bold: true,
       color: stripHash(c.accent),
       align: 'right',
@@ -714,12 +1041,13 @@ export async function buildPptxFile(params: {
     });
   }
 
+  const hasCoverMeta = Array.isArray(firstSlide.cover_meta) && firstSlide.cover_meta.length > 0;
   coverSlide.addText(firstSlide.title || params.filenamePrefix || 'عرض تقديمي احترافي', {
     x: 0.75,
-    y: 1.5,
+    y: firstSlide.icon && !hasCustomCover ? 1.18 : 1.42,
     w: 8.5,
-    h: 1.45,
-    fontSize: 32,
+    h: 1.05,
+    fontSize: 30,
     bold: true,
     color: stripHash(c.text_light),
     align: 'center',
@@ -730,9 +1058,9 @@ export async function buildPptxFile(params: {
   // Accent divider bar
   coverSlide.addShape(pptx.ShapeType.rect, {
     x: 3.1,
-    y: 3.02,
+    y: firstSlide.icon && !hasCustomCover ? 2.28 : 2.6,
     w: 3.8,
-    h: 0.06,
+    h: 0.05,
     fill: { color: stripHash(c.accent) },
   });
 
@@ -740,17 +1068,62 @@ export async function buildPptxFile(params: {
     cover.subtitle ||
     firstSlide.subtitle ||
     (hasCustomCover ? '' : (firstSlide.bullets || []).slice(0, 2).join(' • ')) ||
-    'عرض تقديمي منسّق بقالب كانفا';
+    '';
   if (subText) {
+    const subColor = isHtmlNative && params.htmlTheme?.coverSubtitleColor
+      ? stripHash(params.htmlTheme.coverSubtitleColor)
+      : stripHash(c.text_light);
     coverSlide.addText(subText, {
       x: 0.9,
-      y: 3.22,
+      y: firstSlide.icon && !hasCustomCover ? 2.4 : 2.75,
       w: 8.2,
-      h: 0.95,
-      fontSize: 17,
-      color: stripHash(c.text_light),
+      h: 0.65,
+      fontSize: 18,
+      color: subColor,
       align: 'center',
       fontFace,
+      rtlMode: true,
+    });
+  }
+
+  if (hasCoverMeta) {
+    const metaLines = firstSlide.cover_meta!.slice(0, 4);
+    const metaBoxY = 3.22;
+    const metaBoxH = Math.min(1.85, Math.max(1.2, metaLines.length * 0.44 + 0.35));
+    coverSlide.addShape(pptx.ShapeType.roundRect, {
+      x: 1.85,
+      y: metaBoxY,
+      w: 6.3,
+      h: metaBoxH,
+      fill: { color: 'FFFFFF', transparency: 88 },
+      line: { color: 'FFFFFF', width: 1, transparency: 65 },
+    });
+    const metaRuns: PptxGenJS.TextProps[] = [];
+    metaLines.forEach((line) => {
+      const colonIdx = line.indexOf(':');
+      if (colonIdx > 0 && colonIdx < 30) {
+        metaRuns.push({
+          text: `${line.slice(0, colonIdx + 1)} `,
+          options: { fontSize: 14, color: stripHash(c.text_light), fontFace },
+        });
+        metaRuns.push({
+          text: line.slice(colonIdx + 1).trim(),
+          options: { fontSize: 14.5, bold: true, color: stripHash(c.accent), fontFace, breakLine: true },
+        });
+      } else {
+        metaRuns.push({
+          text: line,
+          options: { fontSize: 14, bold: true, color: stripHash(c.accent), fontFace, breakLine: true },
+        });
+      }
+    });
+    coverSlide.addText(metaRuns, {
+      x: 2.05,
+      y: metaBoxY + 0.14,
+      w: 5.9,
+      h: metaBoxH - 0.25,
+      align: 'center',
+      valign: 'middle',
       rtlMode: true,
     });
   }
@@ -758,10 +1131,10 @@ export async function buildPptxFile(params: {
   if (cover.presenter || cover.date) {
     coverSlide.addText([cover.presenter, cover.date].filter(Boolean).join('  |  '), {
       x: 0.8,
-      y: 4.38,
+      y: hasCoverMeta ? 5.12 : 4.38,
       w: 8.4,
-      h: 0.48,
-      fontSize: 13.5,
+      h: 0.38,
+      fontSize: 12.5,
       color: stripHash(c.accent),
       align: 'center',
       fontFace,
@@ -769,64 +1142,144 @@ export async function buildPptxFile(params: {
     });
   }
 
-  // Subsequent slides
+  // Subsequent slides (exact 1:1 with HTML slides)
   const restSlides = params.slides.slice(1);
   restSlides.forEach((s, idx) => {
     const slide = pptx.addSlide();
     slide.background = { color: stripHash(c.bg) };
 
-    if (isLuxuryFrame) {
+    if (isHtmlNative) {
+      // Top 8px border-top accent matching .slide { border-top: 8px solid #a0522d }
+      const topBarCol = params.htmlTheme?.borderTopColor || c.primary;
       slide.addShape(pptx.ShapeType.rect, {
-        x: 0.16,
-        y: 0.14,
-        w: 9.68,
-        h: 5.34,
-        fill: { type: 'none' },
-        line: { color: stripHash(c.primary), width: 1.5 },
+        x: 0,
+        y: 0,
+        w: 10,
+        h: 0.11,
+        fill: { color: stripHash(topBarCol) },
       });
-    } else if (isStripe || isGeometric) {
+
+      // Circular icon badge on right (.slide-header i)
+      const iconBg = params.htmlTheme?.iconBg || '#FDF3E8';
+      const iconCol = params.htmlTheme?.iconColor || c.primary;
+      if (s.icon) {
+        slide.addShape(pptx.ShapeType.ellipse, {
+          x: 8.85,
+          y: 0.24,
+          w: 0.68,
+          h: 0.68,
+          fill: { color: stripHash(iconBg) },
+        });
+        slide.addText(s.icon, {
+          x: 8.85,
+          y: 0.24,
+          w: 0.68,
+          h: 0.68,
+          fontSize: 21,
+          color: stripHash(iconCol),
+          align: 'center',
+          valign: 'middle',
+        });
+      }
+
+      slide.addText(s.title || `شريحة ${idx + 2}`, {
+        x: 0.45,
+        y: 0.28,
+        w: s.icon ? 8.22 : 9.1,
+        h: 0.6,
+        fontSize: 22,
+        bold: true,
+        color: stripHash(c.secondary === '#3E2723' ? '#2C3E50' : c.text_dark),
+        align: 'right',
+        valign: 'middle',
+        fontFace,
+        rtlMode: true,
+      });
+
+      // Dashed separator line (.slide-header border-bottom)
+      slide.addShape(pptx.ShapeType.line, {
+        x: 0.45,
+        y: 1.03,
+        w: 9.1,
+        h: 0,
+        line: { color: 'BDC3C7', width: 1.2, dashType: 'dash' },
+      });
+    } else {
+      if (isLuxuryFrame) {
+        slide.addShape(pptx.ShapeType.rect, {
+          x: 0.16,
+          y: 0.14,
+          w: 9.68,
+          h: 5.34,
+          fill: { type: 'none' },
+          line: { color: stripHash(c.primary), width: 1.5 },
+        });
+      } else if (isStripe || isGeometric) {
+        slide.addShape(pptx.ShapeType.rect, {
+          x: 9.82,
+          y: 0.95,
+          w: 0.18,
+          h: 4.675,
+          fill: { color: stripHash(c.accent) },
+        });
+      }
+
+      // Top header bar for Canva themes
+      const headerBg = isPastelOrCard ? c.secondary : c.primary;
       slide.addShape(pptx.ShapeType.rect, {
-        x: 9.82,
-        y: 0.95,
-        w: 0.18,
-        h: 4.675,
+        x: 0,
+        y: 0,
+        w: 10,
+        h: 0.92,
+        fill: { color: stripHash(headerBg) },
+      });
+      slide.addShape(pptx.ShapeType.rect, {
+        x: 0,
+        y: 0.92,
+        w: 10,
+        h: 0.06,
         fill: { color: stripHash(c.accent) },
+      });
+
+      if (s.icon) {
+        slide.addShape(pptx.ShapeType.ellipse, {
+          x: 8.92,
+          y: 0.16,
+          w: 0.6,
+          h: 0.6,
+          fill: { color: stripHash(c.card_bg) },
+          line: { color: stripHash(c.accent), width: 1 },
+        });
+        slide.addText(s.icon, {
+          x: 8.92,
+          y: 0.16,
+          w: 0.6,
+          h: 0.6,
+          fontSize: 18,
+          color: stripHash(c.primary),
+          align: 'center',
+          valign: 'middle',
+        });
+      }
+
+      slide.addText(s.title || `شريحة ${idx + 2}`, {
+        x: 0.45,
+        y: 0.12,
+        w: s.icon ? 8.32 : 8.95,
+        h: 0.68,
+        fontSize: 21,
+        bold: true,
+        color: stripHash(c.text_light),
+        align: 'right',
+        valign: 'middle',
+        fontFace,
+        rtlMode: true,
       });
     }
 
-    // Top header bar
-    const headerBg = isPastelOrCard ? c.secondary : c.primary;
-    slide.addShape(pptx.ShapeType.rect, {
-      x: 0,
-      y: 0,
-      w: 10,
-      h: 0.92,
-      fill: { color: stripHash(headerBg) },
-    });
-    slide.addShape(pptx.ShapeType.rect, {
-      x: 0,
-      y: 0.92,
-      w: 10,
-      h: 0.06,
-      fill: { color: stripHash(c.accent) },
-    });
-
-    slide.addText(s.title || `شريحة ${idx + 2}`, {
-      x: 0.45,
-      y: 0.12,
-      w: 8.85,
-      h: 0.68,
-      fontSize: 22,
-      bold: true,
-      color: stripHash(c.text_light),
-      align: 'right',
-      fontFace,
-      rtlMode: true,
-    });
-
     if (s.slide_type === 'table' && Array.isArray(s.table_data) && s.table_data.length > 0) {
       const tableRowsData = s.table_data.slice(0, 12);
-      const tblFontSize = tableRowsData.length > 8 ? Math.max(10, bodySize - 9) : Math.max(11, bodySize - 7);
+      const tblFontSize = tableRowsData.length > 8 ? Math.max(10, bodySize - 8) : Math.max(11, bodySize - 6);
       const rows = tableRowsData.map((row, rIdx) =>
         row.slice(0, 7).map((cell) => ({
           text: String(cell || ''),
@@ -866,7 +1319,7 @@ export async function buildPptxFile(params: {
           x: 0.7,
           y: 1.25,
           w: 8.6,
-          h: 3.85,
+          h: 3.75,
           chartColors: [stripHash(c.primary), stripHash(c.accent), stripHash(c.secondary)],
           showLegend: true,
           showValue: true,
@@ -877,53 +1330,100 @@ export async function buildPptxFile(params: {
         (s.image_data && /^data:image\/(png|jpeg|jpg|webp|gif)/i.test(s.image_data) ? s.image_data : undefined) ||
         (images.length > 1 ? images[(idx % (images.length - 1)) + 1] : undefined);
       const hasImg = Boolean(slideImg);
-      const contentW = hasImg ? 5.8 : (isStripe ? 8.75 : 9.0);
+      const hasDiagram = Boolean(s.diagram);
+      const contentW = hasImg ? 5.8 : (isStripe ? 8.75 : 9.05);
       const contentX = hasImg ? 3.7 : 0.45;
+      const contentY = isHtmlNative ? 1.18 : 1.18;
+      const bulletsH = hasDiagram ? 1.15 : 3.78;
 
-      if (isPastelOrCard || isLuxuryFrame || isRibbon) {
-        slide.addShape(pptx.ShapeType.roundRect, {
-          x: contentX,
-          y: 1.22,
-          w: contentW,
-          h: 3.92,
-          fill: { color: stripHash(c.card_bg) },
-          line: { color: stripHash(c.accent), width: 1.2 },
-        });
-      } else {
-        slide.addShape(pptx.ShapeType.rect, {
-          x: contentX,
-          y: 1.22,
-          w: contentW,
-          h: 3.92,
-          fill: { color: stripHash(c.card_bg) },
-          line: { color: stripHash(c.primary), width: 0.75 },
-        });
+      if (!isHtmlNative) {
+        if (isPastelOrCard || isLuxuryFrame || isRibbon) {
+          slide.addShape(pptx.ShapeType.roundRect, {
+            x: contentX,
+            y: contentY,
+            w: contentW,
+            h: hasDiagram ? 1.12 : 3.85,
+            fill: { color: stripHash(c.card_bg) },
+            line: { color: stripHash(c.accent), width: 1.2 },
+          });
+        } else {
+          slide.addShape(pptx.ShapeType.rect, {
+            x: contentX,
+            y: contentY,
+            w: contentW,
+            h: hasDiagram ? 1.12 : 3.85,
+            fill: { color: stripHash(c.card_bg) },
+            line: { color: stripHash(c.primary), width: 0.75 },
+          });
+        }
       }
 
       const rawBullets = s.bullets && s.bullets.length ? s.bullets : ['محتوى الشريحة'];
-      const effectiveSize = rawBullets.length >= 6 ? Math.max(13, bodySize - 4) : bodySize;
-      const bulletsText = rawBullets.map((b) => ({
-        text: `◆ ${b}`,
-        options: {
-          fontSize: effectiveSize,
-          color: stripHash(c.text_dark),
-          fontFace,
-          breakLine: true,
-          paraSpaceAfter: rawBullets.length >= 6 ? 6 : 10,
-        },
-      }));
+      const effectiveSize = hasDiagram
+        ? Math.min(16, bodySize)
+        : (rawBullets.length >= 7 ? Math.max(12, bodySize - 4) : (rawBullets.length >= 5 ? Math.max(14, bodySize - 2) : bodySize));
+      const bulletIconColor = isHtmlNative && params.htmlTheme?.bulletIconColor
+        ? stripHash(params.htmlTheme.bulletIconColor)
+        : stripHash(c.accent);
+
+      const bulletsText: PptxGenJS.TextProps[] = [];
+      rawBullets.forEach((b) => {
+        const trimmed = b.trim();
+        // Split optional leading icon symbol + optional "label: desc"
+        const iconMatch = trimmed.match(/^(\S{1,4})\s+(.+)$/);
+        const hasKnownSym = iconMatch && /[^\u0600-\u06FFa-zA-Z0-9\s]/.test(iconMatch[1]);
+        const prefixSym = hasKnownSym ? iconMatch![1] : '◆';
+        const rest = hasKnownSym ? iconMatch![2] : trimmed;
+
+        bulletsText.push({
+          text: `${prefixSym} `,
+          options: { fontSize: effectiveSize, bold: true, color: bulletIconColor, fontFace },
+        });
+        const colonIdx = rest.indexOf(':');
+        if (colonIdx > 1 && colonIdx < 42) {
+          bulletsText.push({
+            text: `${rest.slice(0, colonIdx + 1)} `,
+            options: { fontSize: effectiveSize, bold: true, color: stripHash(c.text_dark), fontFace },
+          });
+          bulletsText.push({
+            text: rest.slice(colonIdx + 1).trim(),
+            options: {
+              fontSize: effectiveSize,
+              color: stripHash(c.text_dark),
+              fontFace,
+              breakLine: true,
+              paraSpaceAfter: rawBullets.length >= 6 ? 6 : 10,
+            },
+          });
+        } else {
+          bulletsText.push({
+            text: rest,
+            options: {
+              fontSize: effectiveSize,
+              color: stripHash(c.text_dark),
+              fontFace,
+              breakLine: true,
+              paraSpaceAfter: rawBullets.length >= 6 ? 6 : 10,
+            },
+          });
+        }
+      });
 
       slide.addText(bulletsText, {
-        x: contentX + 0.25,
-        y: 1.4,
-        w: contentW - 0.5,
-        h: 3.56,
+        x: contentX + (isHtmlNative ? 0.12 : 0.25),
+        y: contentY + (isHtmlNative ? 0.05 : 0.12),
+        w: contentW - (isHtmlNative ? 0.24 : 0.5),
+        h: bulletsH - 0.15,
         align: 'right',
         valign: 'top',
         rtlMode: true,
       });
 
-      if (slideImg) {
+      if (s.diagram) {
+        renderSlideDiagram(pptx, slide, s.diagram, c, fontFace, isHtmlNative, 2.42, 2.5);
+      }
+
+      if (slideImg && !hasDiagram) {
         try {
           slide.addShape(pptx.ShapeType.roundRect, {
             x: 0.4,
@@ -940,26 +1440,35 @@ export async function buildPptxFile(params: {
       }
     }
 
-    // Slide footer
-    slide.addText(`${resolved.name}`, {
+    // Slide footer (.slide-footer)
+    const footY = 5.18;
+    const footColor = isHtmlNative ? stripHash(params.htmlTheme?.footerColor || '#95A5A6') : stripHash(c.primary);
+    slide.addShape(pptx.ShapeType.line, {
+      x: 0.45,
+      y: footY - 0.04,
+      w: 9.1,
+      h: 0,
+      line: { color: isHtmlNative ? 'ECF0F1' : stripHash(c.accent), width: 0.75 },
+    });
+    slide.addText(s.footer_left || resolved.name, {
       x: 4.5,
-      y: 5.25,
-      w: 5.0,
+      y: footY,
+      w: 5.05,
       h: 0.28,
       fontSize: 9.5,
-      color: stripHash(c.primary),
+      color: footColor,
       align: 'right',
       fontFace,
       rtlMode: true,
     });
-    slide.addText(`${idx + 2}`, {
-      x: 0.35,
-      y: 5.25,
+    slide.addText(s.footer_number || `${idx + 2}`, {
+      x: 0.45,
+      y: footY,
       w: 0.8,
       h: 0.28,
       fontSize: 10,
       bold: true,
-      color: stripHash(c.primary),
+      color: footColor,
       align: 'left',
     });
   });
@@ -1049,55 +1558,161 @@ export async function extractFileContent(fileBuffer: Buffer, originalName: strin
   return { full_text: fullText, word_count: words, tables, slides };
 }
 
+export interface ParsedHtmlBlock {
+  kind: 'banner' | 'card' | 'heading' | 'paragraph' | 'bullet' | 'table' | 'image';
+  text?: string;
+  subtext?: string;
+  level?: number;
+  bgHex?: string;
+  fgHex?: string;
+  borderHex?: string;
+  table?: string[][];
+  tableHeaderBg?: string;
+  tableHeaderFg?: string;
+  imageData?: string;
+}
+
 export function parseHtmlDocument(html: string): {
   title: string;
   sections: Array<{ heading: string; paragraphs: string[]; bullets: string[]; table?: string[][] }>;
   tables: string[][][];
+  blocks: ParsedHtmlBlock[];
+  tableNames: string[];
 } {
   const $ = cheerio.load(html || '');
+  const rawCss = $('style')
+    .map((_i, el) => $(el).html() || '')
+    .get()
+    .join('\n');
+
+  const normHex = (raw?: string, fb = ''): string => {
+    if (!raw) return fb;
+    const m = String(raw).match(/#([0-9a-fA-F]{3,6})\b/);
+    if (!m) return fb;
+    let h = m[1].toUpperCase();
+    if (h.length === 3) h = `${h[0]}${h[0]}${h[1]}${h[1]}${h[2]}${h[2]}`;
+    return h.length === 6 ? h : fb;
+  };
+  const cssColor = (selRe: RegExp, propRe: RegExp, fb: string) => {
+    const m = rawCss.match(selRe);
+    if (!m) return fb;
+    const pm = m[1].match(propRe);
+    return pm ? normHex(pm[1], fb) : fb;
+  };
+
+  const thBg = cssColor(/(?:table[^\n{]*\bth|\bth)\s*\{([^}]*)\}/i, /background(?:-color)?\s*:\s*([^;]+)/i, '0F172A');
+  const thFg = cssColor(/(?:table[^\n{]*\bth|\bth)\s*\{([^}]*)\}/i, /(?:^|;)\s*color\s*:\s*([^;]+)/i, 'FFFFFF');
+  const bannerBg = cssColor(/\.(?:header-banner|cover|hero|slide\.cover)\s*\{([^}]*)\}/i, /background(?:-color)?\s*:\s*([^;]+)/i, '1E3A8A');
+  const boxBg = cssColor(/\.(?:highlight-box|card|callout|note)\s*\{([^}]*)\}/i, /background(?:-color)?\s*:\s*([^;]+)/i, 'EFF6FF');
+  const boxBorder = cssColor(/\.(?:highlight-box|card|callout|note)\s*\{([^}]*)\}/i, /border(?:-[a-z]+)?\s*:[^;]*?(#[0-9a-fA-F]{3,6})/i, '2563EB');
+  const hColor = cssColor(/(?:h1|h2|\.slide-header\s+h2)\s*\{([^}]*)\}/i, /(?:^|;)\s*color\s*:\s*([^;]+)/i, '1E3A8A');
+
   $('script, style, noscript, template').remove();
-  const title = $('title').text().trim() || $('h1').first().text().trim() || 'مستند احترافي';
+  const cleanTxt = (s: string) => s.replace(/\s+/g, ' ').trim();
+  const title = cleanTxt($('title').text()) || cleanTxt($('h1').first().text()) || 'مستند احترافي';
   const tables: string[][][] = [];
+  const tableNames: string[] = [];
+  const blocks: ParsedHtmlBlock[] = [];
   const sections: Array<{ heading: string; paragraphs: string[]; bullets: string[]; table?: string[][] }> = [];
+  const seen = new Set<string>();
 
   let current = { heading: title, paragraphs: [] as string[], bullets: [] as string[], table: undefined as string[][] | undefined };
 
-  $('h1, h2, h3, h4, p, ul, ol, table').each((_i, el) => {
+  $('.header-banner, .slide.cover, h1, h2, h3, h4, .highlight-box, .card, .kpi, blockquote, ul, ol, table, img, p').each((_i, el) => {
+    const $el = $(el);
     const tag = (el.tagName || '').toLowerCase();
-    if (tag !== 'table' && $(el).closest('table').length > 0) return;
-    if (tag === 'p' && $(el).closest('li').length > 0) return;
+    if (tag !== 'table' && $el.closest('table').length > 0) return;
+    if ($el.closest('.header-banner, .slide.cover, .highlight-box, .card, .kpi, blockquote').length > 0 &&
+        !$el.is('.header-banner, .slide.cover, .highlight-box, .card, .kpi, blockquote, table, img')) {
+      return;
+    }
+    if (tag === 'p' && $el.closest('li').length > 0) return;
+
+    const stAttr = $el.attr('style') || '';
+    const inlineBg = normHex((stAttr.match(/background(?:-color)?\s*:\s*([^;]+)/i) || [])[1], '');
+    const inlineFg = normHex((stAttr.match(/(?:^|;)\s*color\s*:\s*([^;]+)/i) || [])[1], '');
+    const inlineBorder = normHex((stAttr.match(/border[^;]*?(#[0-9a-fA-F]{3,6})/i) || [])[1], '');
+
+    if ($el.is('.header-banner, .slide.cover')) {
+      const hTxt = cleanTxt($el.find('h1, h2').first().text());
+      const pTxt = cleanTxt($el.find('h3, p').first().text());
+      if (hTxt) seen.add(hTxt);
+      if (pTxt) seen.add(pTxt);
+      if (hTxt || pTxt) {
+        blocks.push({ kind: 'banner', text: hTxt || title, subtext: pTxt !== hTxt ? pTxt : '', bgHex: inlineBg || bannerBg, fgHex: inlineFg || 'FFFFFF' });
+        if (pTxt && pTxt !== hTxt) current.paragraphs.push(pTxt);
+      }
+      return;
+    }
+
+    if ($el.is('.highlight-box, .card, .kpi, blockquote')) {
+      const cTitle = cleanTxt($el.find('h2, h3, h4, strong').first().text());
+      const fullTxt = cleanTxt($el.text());
+      if (!fullTxt || seen.has(fullTxt)) return;
+      seen.add(fullTxt);
+      const rest = cTitle && fullTxt.startsWith(cTitle) ? fullTxt.slice(cTitle.length).replace(/^[:\s-]+/, '') : fullTxt;
+      blocks.push({
+        kind: 'card',
+        text: cTitle && rest !== fullTxt ? cTitle : '',
+        subtext: rest,
+        bgHex: inlineBg || boxBg,
+        fgHex: inlineFg || '1E293B',
+        borderHex: inlineBorder || boxBorder,
+      });
+      current.paragraphs.push(fullTxt);
+      return;
+    }
 
     if (tag === 'h1' || tag === 'h2' || tag === 'h3' || tag === 'h4') {
+      const hTxt = cleanTxt($el.text());
+      if (!hTxt || seen.has(hTxt)) return;
+      seen.add(hTxt);
       if (current.paragraphs.length || current.bullets.length || current.table) {
         sections.push(current);
       }
-      current = { heading: $(el).text().replace(/\s+/g, ' ').trim() || title, paragraphs: [], bullets: [], table: undefined };
+      current = { heading: hTxt || title, paragraphs: [], bullets: [], table: undefined };
+      blocks.push({ kind: 'heading', text: hTxt, level: Number(tag[1]) || 2, fgHex: inlineFg || hColor });
     } else if (tag === 'p') {
-      const txt = $(el).text().replace(/\s+/g, ' ').trim();
-      if (txt) current.paragraphs.push(txt);
+      const txt = cleanTxt($el.text());
+      if (txt && !seen.has(txt)) {
+        seen.add(txt);
+        current.paragraphs.push(txt);
+        blocks.push({ kind: 'paragraph', text: txt, fgHex: inlineFg || '1E293B' });
+      }
     } else if (tag === 'ul' || tag === 'ol') {
-      $(el)
-        .find('li')
-        .each((_li, liEl) => {
-          const txt = $(liEl).text().replace(/\s+/g, ' ').trim();
-          if (txt) current.bullets.push(txt);
-        });
+      $el.children('li').each((idx, liEl) => {
+        const txt = cleanTxt($(liEl).text());
+        if (txt && !seen.has(txt)) {
+          seen.add(txt);
+          current.bullets.push(txt);
+          blocks.push({ kind: 'bullet', text: tag === 'ol' ? `${idx + 1}. ${txt}` : `• ${txt}`, fgHex: '1E293B' });
+        }
+      });
+    } else if (tag === 'img') {
+      const src = ($el.attr('src') || '').trim();
+      if (/^data:image\/(png|jpeg|jpg|gif|webp);base64,/i.test(src) && src.length > 140) {
+        blocks.push({ kind: 'image', imageData: src });
+      }
     } else if (tag === 'table') {
       const rows: string[][] = [];
-      $(el)
-        .find('tr')
-        .each((_ri, trEl) => {
-          const row: string[] = [];
-          $(trEl)
-            .find('th, td')
-            .each((_ci, cellEl) => {
-              row.push($(cellEl).text().replace(/\s+/g, ' ').trim());
-            });
-          if (row.length) rows.push(row);
-        });
+      $el.find('tr').each((_ri, trEl) => {
+        const row: string[] = [];
+        $(trEl)
+          .find('th, td')
+          .each((_ci, cellEl) => {
+            const cText = cleanTxt($(cellEl).text());
+            const cs = Math.max(1, parseInt($(cellEl).attr('colspan') || '1', 10) || 1);
+            row.push(cText);
+            for (let k = 1; k < cs; k++) row.push('');
+          });
+        if (row.length && row.some(Boolean)) rows.push(row);
+      });
       if (rows.length) {
         tables.push(rows);
+        const cap = cleanTxt($el.find('caption').text()) || cleanTxt($el.prev('h2, h3, h4, .table-title').text()) || `جدول_${tables.length}`;
+        tableNames.push(cap);
         current.table = rows;
+        blocks.push({ kind: 'table', table: rows, tableHeaderBg: thBg, tableHeaderFg: thFg });
       }
     }
   });
@@ -1106,30 +1721,191 @@ export function parseHtmlDocument(html: string): {
     sections.push(current);
   }
 
-  if (!sections.length) {
-    const bodyText = $('body').text().replace(/\s+/g, ' ').trim();
+  if (!sections.length && !blocks.length) {
+    const bodyText = cleanTxt($('body').text());
     if (bodyText) {
       sections.push({ heading: title, paragraphs: [bodyText], bullets: [] });
+      blocks.push({ kind: 'paragraph', text: bodyText, fgHex: '0F172A' });
     }
   }
 
-  return { title, sections, tables };
+  return { title, sections, tables, blocks, tableNames };
+}
+
+const FA_ICON_SYMBOL_MAP: Record<string, string> = {
+  'fa-laptop-code': '💻',
+  'fa-bullseye': '🎯',
+  'fa-check': '✔',
+  'fa-globe': '🌐',
+  'fa-network-wired': '🔗',
+  'fa-clock-rotate-left': '🕒',
+  'fa-server': '🖥️',
+  'fa-hashtag': '#',
+  'fa-layer-group': '📚',
+  'fa-sitemap': '🗺️',
+  'fa-language': '🔤',
+  'fa-laptop': '💻',
+  'fa-database': '🗄️',
+  'fa-spider': '🕸️',
+  'fa-code-compare': '⇄',
+  'fa-file-code': '📄',
+  'fa-link': '🔗',
+  'fa-html5': '🌐',
+  'fa-tags': '🏷️',
+  'fa-code': '</>',
+  'fa-toolbox': '🧰',
+  'fa-keyboard': '⌨️',
+  'fa-window-maximize': '🪟',
+  'fa-triangle-exclamation': '⚠️',
+  'fa-css3-alt': '🎨',
+  'fa-palette': '🎨',
+  'fa-brush': '🖌️',
+  'fa-file-import': '📥',
+  'fa-crosshairs': '⌖',
+  'fa-js': '⚡',
+  'fa-js-square': '⚡',
+  'fa-bolt': '⚡',
+  'fa-box-open': '📦',
+  'fa-terminal': '>_',
+  'fa-print': '🖨️',
+  'fa-bell': '🔔',
+  'fa-gears': '⚙️',
+  'fa-code-branch': '⑂',
+  'fa-rotate': '🔄',
+  'fa-cube': '🧊',
+  'fa-tree': '🌳',
+  'fa-bootstrap': '🅱️',
+};
+
+function faClassToSymbol(classAttr?: string): string {
+  if (!classAttr) return '';
+  const tokens = classAttr.split(/\s+/);
+  for (const tok of tokens) {
+    if (FA_ICON_SYMBOL_MAP[tok]) return FA_ICON_SYMBOL_MAP[tok];
+  }
+  return '';
+}
+
+function extractCssColorFromRule(css: string, selectorRegex: RegExp, propRegex: RegExp): string {
+  const m = css.match(selectorRegex);
+  if (!m) return '';
+  const pm = m[1].match(propRegex);
+  return pm ? pm[1].trim() : '';
+}
+
+function extractHtmlNativeTheme($: cheerio.CheerioAPI, docTitle: string): HtmlExtractedTheme | null {
+  const rawCss = $('style')
+    .map((_i, el) => $(el).html() || '')
+    .get()
+    .join('\n');
+  if (!rawCss.trim()) return null;
+
+  const normalizeHex = (val: string, fb: string) => {
+    const s = String(val || '').trim();
+    if (/^#[0-9a-fA-F]{6}$/.test(s)) return s.toUpperCase();
+    if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+      return `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`.toUpperCase();
+    }
+    return fb;
+  };
+
+  let primary = '#A0522D';
+  let secondary = '#3E2723';
+  const coverRule = rawCss.match(/\.slide\.cover\s*\{([^}]*)\}/i);
+  if (coverRule) {
+    const gradColors = coverRule[1].match(/#[0-9a-fA-F]{3,6}/g);
+    if (gradColors && gradColors.length >= 2) {
+      secondary = normalizeHex(gradColors[0], '#3E2723');
+      primary = normalizeHex(gradColors[1], '#A0522D');
+    } else if (gradColors && gradColors.length === 1) {
+      primary = normalizeHex(gradColors[0], '#A0522D');
+    }
+  } else {
+    const borderCol = extractCssColorFromRule(rawCss, /\.slide\s*\{([^}]*)\}/i, /border-top[^;]*(#[0-9a-fA-F]{3,6})/i);
+    if (borderCol) primary = normalizeHex(borderCol, '#A0522D');
+  }
+
+  const borderTopColor = normalizeHex(
+    extractCssColorFromRule(rawCss, /\.slide\s*\{([^}]*)\}/i, /border-top[^;]*(#[0-9a-fA-F]{3,6})/i) || primary,
+    primary
+  );
+  const bg = normalizeHex(
+    extractCssColorFromRule(rawCss, /\.slide\s*\{([^}]*)\}/i, /background(?:-color)?\s*:\s*(#[0-9a-fA-F]{3,6})/i) || '#FFFFFF',
+    '#FFFFFF'
+  );
+  const accent = normalizeHex(
+    extractCssColorFromRule(rawCss, /\.slide\.cover\s+i\.main-icon\s*\{([^}]*)\}/i, /color\s*:\s*(#[0-9a-fA-F]{3,6})/i) ||
+      extractCssColorFromRule(rawCss, /\.student-info\s+span\s*\{([^}]*)\}/i, /color\s*:\s*(#[0-9a-fA-F]{3,6})/i) ||
+      '#F1C40F',
+    '#F1C40F'
+  );
+  const coverSubtitleColor = normalizeHex(
+    extractCssColorFromRule(rawCss, /\.slide\.cover\s+h3\s*\{([^}]*)\}/i, /color\s*:\s*(#[0-9a-fA-F]{3,6})/i) || '#F5CBA7',
+    '#F5CBA7'
+  );
+  const iconBg = normalizeHex(
+    extractCssColorFromRule(rawCss, /\.slide-header\s+i\s*\{([^}]*)\}/i, /background(?:-color)?\s*:\s*(#[0-9a-fA-F]{3,6})/i) || '#FDF3E8',
+    '#FDF3E8'
+  );
+  const iconColor = normalizeHex(
+    extractCssColorFromRule(rawCss, /\.slide-header\s+i\s*\{([^}]*)\}/i, /(?:^|;)\s*color\s*:\s*(#[0-9a-fA-F]{3,6})/i) || primary,
+    primary
+  );
+  const textDark = normalizeHex(
+    extractCssColorFromRule(rawCss, /\.slide-content\s*\{([^}]*)\}/i, /color\s*:\s*(#[0-9a-fA-F]{3,6})/i) || '#34495E',
+    '#34495E'
+  );
+  const bulletIconColor = normalizeHex(
+    extractCssColorFromRule(rawCss, /\.slide-content\s+li\s+i\s*\{([^}]*)\}/i, /color\s*:\s*(#[0-9a-fA-F]{3,6})/i) || '#D35400',
+    '#D35400'
+  );
+  const footerColor = normalizeHex(
+    extractCssColorFromRule(rawCss, /\.slide-footer\s*\{([^}]*)\}/i, /color\s*:\s*(#[0-9a-fA-F]{3,6})/i) || '#95A5A6',
+    '#95A5A6'
+  );
+  const fontMatch = rawCss.match(/font-family\s*:\s*['"]?([A-Za-z0-9\s_-]+)/i);
+  const fontName = fontMatch ? fontMatch[1].trim() : 'Cairo';
+
+  return {
+    name: `التصميم الأصلي (${docTitle.slice(0, 32)})`,
+    colors: {
+      primary,
+      secondary,
+      accent,
+      bg,
+      card_bg: '#FFFFFF',
+      text_dark: textDark,
+      text_light: '#FFFFFF',
+    },
+    fontName,
+    coverSubtitleColor,
+    iconBg,
+    iconColor,
+    bulletIconColor,
+    footerColor,
+    borderTopColor,
+  };
 }
 
 export function parseHtmlToSlides(html: string, titleOverride?: string): {
   title: string;
   slides: SlideItem[];
   wordCount: number;
+  htmlTheme?: HtmlExtractedTheme | null;
 } {
   const $ = cheerio.load(html || '');
+  const rawTitle = $('title').text().replace(/\s+/g, ' ').trim();
+  const docTitleHint =
+    String(titleOverride || '').replace(/\s+/g, ' ').trim() ||
+    $('h1').first().text().replace(/\s+/g, ' ').trim() ||
+    rawTitle ||
+    'عرض تقديمي احترافي';
+  const htmlTheme = extractHtmlNativeTheme($, docTitleHint);
+
   $('script, style, noscript, template, iframe').remove();
 
   const cleanTxt = (s: string) => s.replace(/\s+/g, ' ').trim();
-  const docTitle =
-    cleanTxt(String(titleOverride || '')) ||
-    cleanTxt($('h1').first().text()) ||
-    cleanTxt($('title').text()) ||
-    'عرض تقديمي احترافي';
+  const docTitle = docTitleHint;
 
   const bodyText = cleanTxt($('body').text() || $.root().text());
   const wordCount = bodyText ? bodyText.split(/\s+/).filter(Boolean).length : 0;
@@ -1176,13 +1952,16 @@ export function parseHtmlToSlides(html: string, titleOverride?: string): {
     heading: string,
     bullets: string[],
     imageData?: string,
-    slideType = 'content'
+    slideType = 'content',
+    extra?: Partial<SlideItem> & { exactSlide?: boolean }
   ) => {
     const cleanBullets = bullets.map(cleanTxt).filter(Boolean);
-    if (!cleanBullets.length && !imageData) return;
-    const chunkSize = 6;
+    if (!cleanBullets.length && !imageData && !extra?.diagram) return;
+    const { exactSlide, ...slideExtra } = extra || {};
+    const chunkSize = exactSlide ? 14 : 6;
     if (cleanBullets.length <= chunkSize) {
       outSlides.push({
+        ...slideExtra,
         title: heading,
         bullets: cleanBullets.length ? cleanBullets : [heading],
         slide_type: slideType,
@@ -1193,6 +1972,7 @@ export function parseHtmlToSlides(html: string, titleOverride?: string): {
     for (let i = 0; i < cleanBullets.length; i += chunkSize) {
       const part = Math.floor(i / chunkSize) + 1;
       outSlides.push({
+        ...(part === 1 ? slideExtra : {}),
         title: part === 1 ? heading : `${heading} (${part})`,
         bullets: cleanBullets.slice(i, i + chunkSize),
         slide_type: slideType,
@@ -1203,7 +1983,7 @@ export function parseHtmlToSlides(html: string, titleOverride?: string): {
 
   const slides: SlideItem[] = [];
 
-  // 1) Fast path: explicit slide / page / section containers
+  // 1) Fast path: explicit slide / page / section containers (preserves exact slide count!)
   const slideContainers = $('.slide, .ppt-slide, [data-slide], .canva-a4-sheet, main > section, body > section, article.slide')
     .toArray()
     .filter((el) => {
@@ -1216,9 +1996,21 @@ export function parseHtmlToSlides(html: string, titleOverride?: string): {
   if (slideContainers.length >= 2) {
     slideContainers.forEach((el, idx) => {
       const $el = $(el);
+      const isCoverSlide = idx === 0 || $el.hasClass('cover');
       const heading =
-        cleanTxt($el.find('h1, h2, h3, h4, .slide-title, .title').first().text()) ||
+        cleanTxt($el.find('.slide-header h2, h1, h2, .slide-title, .title').first().text()) ||
         (idx === 0 ? docTitle : `شريحة ${idx + 1}`);
+
+      const headerIconSym =
+        faClassToSymbol($el.find('.slide-header i, i.main-icon').first().attr('class')) || undefined;
+
+      const footerSpans = $el
+        .find('.slide-footer span')
+        .map((_fi, fEl) => cleanTxt($(fEl).text()))
+        .get()
+        .filter(Boolean);
+      const footerLeft = footerSpans[0] || undefined;
+      const footerNumber = footerSpans[1] || undefined;
 
       let slideImg: string | undefined;
       $el.find('img').each((_ii, imgEl) => {
@@ -1228,31 +2020,119 @@ export function parseHtmlToSlides(html: string, titleOverride?: string): {
         }
       });
 
+      // Extract structured visual diagrams (.dns-diagram, .url-diagram, .html-diagram)
+      let diagram: SlideDiagram | undefined;
+      if ($el.find('.dns-diagram').length > 0) {
+        const nodes = $el
+          .find('.dns-diagram .dns-node')
+          .map((_ni, nEl) => {
+            const $n = $(nEl);
+            const iconBox = $n.find('.dns-icon');
+            const styleAttr = iconBox.attr('style') || '';
+            const colMatch = styleAttr.match(/(?:^|;)\s*color\s*:\s*(#[0-9a-fA-F]{3,6})/i);
+            const bgMatch = styleAttr.match(/background(?:-color)?\s*:\s*(#[0-9a-fA-F]{3,6})/i);
+            return {
+              label: cleanTxt($n.find('.dns-label').text()),
+              icon: faClassToSymbol(iconBox.find('i').attr('class')) || '🖥️',
+              color: colMatch ? colMatch[1] : '#3498DB',
+              bg: bgMatch ? bgMatch[1] : '#E8F4FC',
+            };
+          })
+          .get();
+        if (nodes.length) diagram = { kind: 'dns', nodes };
+      } else if ($el.find('.url-diagram').length > 0) {
+        const urlText = cleanTxt($el.find('.url-diagram .url-text').text());
+        const nodes = $el
+          .find('.url-diagram .url-part .url-label')
+          .map((_ni, nEl) => ({ label: cleanTxt($(nEl).text()) }))
+          .get();
+        if (urlText || nodes.length) diagram = { kind: 'url', urlText, nodes };
+      } else if ($el.find('.html-diagram').length > 0) {
+        const $hd = $el.find('.html-diagram');
+        const tagParts = $hd
+          .find('.html-row span')
+          .map((_ti, tEl) => ({ label: cleanTxt($(tEl).text()) }))
+          .get();
+        const headerTxt = cleanTxt($hd.children().first().text());
+        const footerSpansDiag = $hd
+          .children()
+          .last()
+          .find('span')
+          .map((_si, sEl) => cleanTxt($(sEl).text()))
+          .get();
+        diagram = {
+          kind: 'html_element',
+          headerText: headerTxt || 'HTML Element',
+          nodes: tagParts,
+          footerLeft: footerSpansDiag[0] || 'Start Tag',
+          footerRight: footerSpansDiag[1] || 'End Tag',
+        };
+      }
+
+      if (isCoverSlide) {
+        const coverSub = cleanTxt($el.find('h3').first().text());
+        const coverMeta = $el
+          .find('.student-info p, .cover-meta p')
+          .map((_mi, mEl) => cleanTxt($(mEl).text()))
+          .get()
+          .filter(Boolean);
+        const fallbackBullets = !coverMeta.length
+          ? $el
+              .find('p, li')
+              .map((_pi, pEl) => cleanTxt($(pEl).text()))
+              .get()
+              .filter((t) => t && t !== heading && t !== coverSub)
+              .slice(0, 4)
+          : coverMeta;
+        slides.push({
+          title: heading,
+          subtitle: coverSub || fallbackBullets[0] || '',
+          bullets: fallbackBullets,
+          cover_meta: coverMeta.length ? coverMeta : undefined,
+          icon: headerIconSym,
+          footer_left: footerLeft,
+          footer_number: footerNumber,
+          slide_type: 'title',
+          image_data: slideImg,
+        });
+        return;
+      }
+
       const items: string[] = [];
       const seenItem = new Set<string>();
-      $el.find('li, p, .card, .kpi, blockquote').each((_bi, bEl) => {
+      $el.find('li, .slide-content > p, .card, .kpi, blockquote').each((_bi, bEl) => {
         const $b = $(bEl);
-        if ($b.closest('table').length > 0) return;
+        if ($b.closest('table, .visual-box, .slide-footer, .slide-header').length > 0) return;
         if ($b.is('p') && $b.closest('li, .card, .kpi').length > 0) return;
+        const liSym = $b.is('li') ? faClassToSymbol($b.find('i').first().attr('class')) : '';
         const txt = cleanTxt($b.text());
         if (txt && txt !== heading && !seenItem.has(txt)) {
           seenItem.add(txt);
-          items.push(txt.slice(0, 200));
+          items.push(`${liSym ? liSym + ' ' : ''}${txt}`.slice(0, 220));
         }
       });
 
       const tblEls = $el.find('table').toArray();
-      if (items.length || slideImg || !tblEls.length) {
-        if (idx === 0) {
+      if (items.length || slideImg || diagram || !tblEls.length) {
+        const chunkLimit = $el.is('.slide, .ppt-slide, [data-slide]') ? 14 : 6;
+        if (items.length <= chunkLimit) {
           slides.push({
             title: heading,
-            subtitle: items[0] || '',
-            bullets: items.slice(0, 4),
-            slide_type: 'title',
+            bullets: items.length ? items : [heading],
+            slide_type: 'content',
+            icon: headerIconSym,
+            footer_left: footerLeft,
+            footer_number: footerNumber,
+            diagram,
             image_data: slideImg,
           });
         } else {
-          pushBulletSlides(slides, heading, items, slideImg, 'content');
+          pushBulletSlides(slides, heading, items, slideImg, 'content', {
+            icon: headerIconSym,
+            footer_left: footerLeft,
+            footer_number: footerNumber,
+            diagram,
+          });
         }
       }
       tblEls.forEach((tEl, ti) => {
@@ -1262,7 +2142,7 @@ export function parseHtmlToSlides(html: string, titleOverride?: string): {
     });
 
     if (slides.length > 0) {
-      return { title: docTitle, slides, wordCount };
+      return { title: docTitle, slides, wordCount, htmlTheme };
     }
   }
 
@@ -1363,7 +2243,7 @@ export function parseHtmlToSlides(html: string, titleOverride?: string): {
     }
   }
 
-  return { title: docTitle, slides, wordCount };
+  return { title: docTitle, slides, wordCount, htmlTheme };
 }
 
 export async function buildDocxFile(params: {
@@ -1372,6 +2252,7 @@ export async function buildDocxFile(params: {
   title: string;
   paragraphs?: string[];
   sections?: Array<{ heading: string; paragraphs: string[]; bullets: string[]; table?: string[][] }>;
+  blocks?: ParsedHtmlBlock[];
   fontFamily?: string;
   fontSizePt?: number;
   marginInches?: number;
@@ -1384,86 +2265,222 @@ export async function buildDocxFile(params: {
   const rtl = params.rtl !== false;
   const children: Array<Paragraph | Table> = [];
 
-  children.push(
-    new Paragraph({
-      heading: HeadingLevel.HEADING_1,
-      alignment: rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
-      bidirectional: rtl,
-      spacing: { after: 220 },
-      children: [new TextRun({ text: params.title || 'مستند Word احترافي', bold: true, size: halfPts + 10, font, color: '1E3A8A' })],
-    })
-  );
-
-  const secs = params.sections && params.sections.length
-    ? params.sections
-    : [{ heading: '', paragraphs: params.paragraphs || [], bullets: [], table: undefined }];
-
-  for (const sec of secs) {
-    if (sec.heading && sec.heading !== params.title) {
-      children.push(
-        new Paragraph({
-          heading: HeadingLevel.HEADING_2,
-          alignment: rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
-          bidirectional: rtl,
-          spacing: { before: 180, after: 120 },
-          children: [new TextRun({ text: sec.heading, bold: true, size: halfPts + 4, font, color: '0F766E' })],
-        })
-      );
-    }
-    for (const p of sec.paragraphs) {
-      children.push(
-        new Paragraph({
-          alignment: rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
-          bidirectional: rtl,
-          spacing: { after: 120 },
-          children: [new TextRun({ text: p, size: halfPts, font })],
-        })
-      );
-    }
-    for (const b of sec.bullets) {
-      children.push(
-        new Paragraph({
-          alignment: rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
-          bidirectional: rtl,
-          spacing: { after: 80 },
-          children: [new TextRun({ text: `• ${b}`, size: halfPts, font })],
-        })
-      );
-    }
-    if (sec.table && sec.table.length > 0) {
-      const tRows = sec.table.map(
-        (row, rIdx) =>
-          new TableRow({
-            children: row.map(
-              (cell) =>
-                new TableCell({
-                  width: { size: Math.floor(100 / Math.max(1, row.length)), type: WidthType.PERCENTAGE },
-                  borders: {
-                    top: { style: BorderStyle.SINGLE, size: 4, color: '94A3B8' },
-                    bottom: { style: BorderStyle.SINGLE, size: 4, color: '94A3B8' },
-                    left: { style: BorderStyle.SINGLE, size: 4, color: '94A3B8' },
-                    right: { style: BorderStyle.SINGLE, size: 4, color: '94A3B8' },
-                  },
+  const makeStyledTable = (rowsData: string[][], headerBg = '0F172A', headerFg = 'FFFFFF') => {
+    const maxCols = Math.max(1, ...rowsData.map((r) => r.length));
+    const colPct = Math.floor(100 / maxCols);
+    const tRows = rowsData.map(
+      (row, rIdx) =>
+        new TableRow({
+          tableHeader: rIdx === 0,
+          children: Array.from({ length: maxCols }, (_x, cIdx) => {
+            const cell = row[cIdx] ?? '';
+            const fillColor = rIdx === 0 ? headerBg : rIdx % 2 === 0 ? 'F8FAFC' : 'FFFFFF';
+            return new TableCell({
+              width: { size: colPct, type: WidthType.PERCENTAGE },
+              shading: { type: ShadingType.CLEAR, color: 'auto', fill: fillColor },
+              margins: { top: 90, bottom: 90, left: 110, right: 110 },
+              borders: {
+                top: { style: BorderStyle.SINGLE, size: 4, color: '94A3B8' },
+                bottom: { style: BorderStyle.SINGLE, size: 4, color: '94A3B8' },
+                left: { style: BorderStyle.SINGLE, size: 4, color: '94A3B8' },
+                right: { style: BorderStyle.SINGLE, size: 4, color: '94A3B8' },
+              },
+              children: [
+                new Paragraph({
+                  alignment: rIdx === 0 ? AlignmentType.CENTER : rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+                  bidirectional: rtl,
                   children: [
-                    new Paragraph({
-                      alignment: AlignmentType.RIGHT,
-                      bidirectional: rtl,
-                      children: [
-                        new TextRun({
-                          text: cell || '',
-                          bold: rIdx === 0,
-                          size: Math.max(18, halfPts - 2),
-                          font,
-                        }),
-                      ],
+                    new TextRun({
+                      text: cell || '',
+                      bold: rIdx === 0,
+                      size: Math.max(18, halfPts - 2),
+                      font,
+                      color: rIdx === 0 ? headerFg : '0F172A',
                     }),
                   ],
-                })
-            ),
+                }),
+              ],
+            });
+          }),
+        })
+    );
+    children.push(
+      new Table({
+        rows: tRows,
+        visuallyRightToLeft: rtl,
+        width: { size: 100, type: WidthType.PERCENTAGE },
+      })
+    );
+    children.push(new Paragraph({ text: '' }));
+  };
+
+  if (params.blocks && params.blocks.length > 0) {
+    for (const blk of params.blocks) {
+      if (blk.kind === 'banner') {
+        const bg = blk.bgHex || '1E3A8A';
+        const fg = blk.fgHex || 'FFFFFF';
+        if (blk.text) {
+          children.push(
+            new Paragraph({
+              alignment: AlignmentType.CENTER,
+              bidirectional: rtl,
+              shading: { type: ShadingType.CLEAR, color: 'auto', fill: bg },
+              spacing: { before: 120, after: blk.subtext ? 40 : 180 },
+              children: [new TextRun({ text: blk.text, bold: true, size: halfPts + 10, font, color: fg })],
+            })
+          );
+        }
+        if (blk.subtext) {
+          children.push(
+            new Paragraph({
+              alignment: AlignmentType.CENTER,
+              bidirectional: rtl,
+              shading: { type: ShadingType.CLEAR, color: 'auto', fill: bg },
+              spacing: { before: 0, after: 180 },
+              children: [new TextRun({ text: blk.subtext, size: halfPts, font, color: fg })],
+            })
+          );
+        }
+      } else if (blk.kind === 'card') {
+        const bg = blk.bgHex || 'EFF6FF';
+        const borderCol = blk.borderHex || '2563EB';
+        if (blk.text) {
+          children.push(
+            new Paragraph({
+              alignment: rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+              bidirectional: rtl,
+              shading: { type: ShadingType.CLEAR, color: 'auto', fill: bg },
+              border: { right: { style: BorderStyle.SINGLE, size: 24, space: 8, color: borderCol } },
+              spacing: { before: 100, after: 40 },
+              children: [new TextRun({ text: blk.text, bold: true, size: halfPts + 2, font, color: borderCol })],
+            })
+          );
+        }
+        if (blk.subtext) {
+          children.push(
+            new Paragraph({
+              alignment: rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+              bidirectional: rtl,
+              shading: { type: ShadingType.CLEAR, color: 'auto', fill: bg },
+              border: { right: { style: BorderStyle.SINGLE, size: 24, space: 8, color: borderCol } },
+              spacing: { before: blk.text ? 0 : 80, after: 140 },
+              children: [new TextRun({ text: blk.subtext, size: halfPts, font, color: blk.fgHex || '1E293B' })],
+            })
+          );
+        }
+      } else if (blk.kind === 'heading' && blk.text) {
+        children.push(
+          new Paragraph({
+            heading: blk.level === 1 ? HeadingLevel.HEADING_1 : HeadingLevel.HEADING_2,
+            alignment: blk.level === 1 ? AlignmentType.CENTER : rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+            bidirectional: rtl,
+            spacing: { before: 180, after: 120 },
+            children: [
+              new TextRun({
+                text: blk.text,
+                bold: true,
+                size: blk.level === 1 ? halfPts + 8 : halfPts + 4,
+                font,
+                color: blk.fgHex || '1E3A8A',
+              }),
+            ],
           })
-      );
-      children.push(new Table({ rows: tRows, width: { size: 100, type: WidthType.PERCENTAGE } }));
-      children.push(new Paragraph({ text: '' }));
+        );
+      } else if (blk.kind === 'paragraph' && blk.text) {
+        children.push(
+          new Paragraph({
+            alignment: rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+            bidirectional: rtl,
+            spacing: { after: 110 },
+            children: [new TextRun({ text: blk.text, size: halfPts, font, color: blk.fgHex || '1E293B' })],
+          })
+        );
+      } else if (blk.kind === 'bullet' && blk.text) {
+        children.push(
+          new Paragraph({
+            alignment: rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+            bidirectional: rtl,
+            spacing: { after: 80 },
+            children: [new TextRun({ text: blk.text, size: halfPts, font, color: blk.fgHex || '1E293B' })],
+          })
+        );
+      } else if (blk.kind === 'table' && blk.table && blk.table.length > 0) {
+        makeStyledTable(blk.table, blk.tableHeaderBg || '0F172A', blk.tableHeaderFg || 'FFFFFF');
+      } else if (blk.kind === 'image' && blk.imageData) {
+        const m = blk.imageData.match(/^data:image\/(png|jpeg|jpg|gif);base64,(.+)$/i);
+        if (m) {
+          try {
+            const imgBuf = Buffer.from(m[2], 'base64');
+            const imgType = m[1].toLowerCase() === 'jpeg' ? 'jpg' : (m[1].toLowerCase() as 'png' | 'jpg' | 'gif');
+            children.push(
+              new Paragraph({
+                alignment: AlignmentType.CENTER,
+                spacing: { before: 80, after: 140 },
+                children: [
+                  new ImageRun({
+                    data: imgBuf,
+                    type: imgType,
+                    transformation: { width: 460, height: 260 },
+                  }),
+                ],
+              })
+            );
+          } catch {
+            // ignore bad image
+          }
+        }
+      }
+    }
+  } else {
+    children.push(
+      new Paragraph({
+        heading: HeadingLevel.HEADING_1,
+        alignment: rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+        bidirectional: rtl,
+        spacing: { after: 220 },
+        children: [new TextRun({ text: params.title || 'مستند Word احترافي', bold: true, size: halfPts + 10, font, color: '1E3A8A' })],
+      })
+    );
+
+    const secs = params.sections && params.sections.length
+      ? params.sections
+      : [{ heading: '', paragraphs: params.paragraphs || [], bullets: [], table: undefined }];
+
+    for (const sec of secs) {
+      if (sec.heading && sec.heading !== params.title) {
+        children.push(
+          new Paragraph({
+            heading: HeadingLevel.HEADING_2,
+            alignment: rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+            bidirectional: rtl,
+            spacing: { before: 180, after: 120 },
+            children: [new TextRun({ text: sec.heading, bold: true, size: halfPts + 4, font, color: '0F766E' })],
+          })
+        );
+      }
+      for (const p of sec.paragraphs) {
+        children.push(
+          new Paragraph({
+            alignment: rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+            bidirectional: rtl,
+            spacing: { after: 120 },
+            children: [new TextRun({ text: p, size: halfPts, font })],
+          })
+        );
+      }
+      for (const b of sec.bullets) {
+        children.push(
+          new Paragraph({
+            alignment: rtl ? AlignmentType.RIGHT : AlignmentType.LEFT,
+            bidirectional: rtl,
+            spacing: { after: 80 },
+            children: [new TextRun({ text: `• ${b}`, size: halfPts, font })],
+          })
+        );
+      }
+      if (sec.table && sec.table.length > 0) {
+        makeStyledTable(sec.table);
+      }
     }
   }
 
@@ -1496,20 +2513,71 @@ export function buildExcelFromHtml(params: { outputDir: string; html: string; fi
   fs.mkdirSync(params.outputDir, { recursive: true });
   const parsed = parseHtmlDocument(params.html);
   const wb = XLSX.utils.book_new();
+  wb.Workbook = { Views: [{ RTL: true }] };
+
+  const parseExcelCell = (val: string): string | number => {
+    const t = String(val || '')
+      .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
+      .replace(/[,٬]/g, '')
+      .trim();
+    if (/^[+-]?\d+(?:\.\d+)?$/.test(t) && !/^0\d+$/.test(t) && t.length <= 14) {
+      const n = Number(t);
+      if (Number.isFinite(n)) return n;
+    }
+    return String(val || '');
+  };
+
+  const formatSheet = (ws: XLSX.WorkSheet, rawRows: Array<Array<string | number>>) => {
+    const maxCols = Math.max(1, ...rawRows.map((r) => r.length));
+    const colWidths = Array.from({ length: maxCols }, (_x, cIdx) => {
+      let maxLen = 12;
+      for (const r of rawRows) {
+        const len = String(r[cIdx] ?? '').length;
+        if (len + 4 > maxLen) maxLen = Math.min(50, len + 4);
+      }
+      return { wch: maxLen };
+    });
+    ws['!cols'] = colWidths;
+    (ws as Record<string, unknown>)['!views'] = [{ rightToLeft: true }];
+  };
+
+  const usedNames = new Set<string>();
+  const makeUniqueSheetName = (raw: string, idx: number) => {
+    let base = (raw || `جدول_${idx + 1}`).replace(/[\\/?*\[\]:]/g, ' ').trim().slice(0, 28) || `جدول_${idx + 1}`;
+    let cand = base;
+    let sfx = 2;
+    while (usedNames.has(cand.toLowerCase())) {
+      cand = `${base.slice(0, 24)}_${sfx++}`;
+    }
+    usedNames.add(cand.toLowerCase());
+    return cand;
+  };
 
   if (parsed.tables.length > 0) {
     parsed.tables.forEach((tbl, idx) => {
-      const ws = XLSX.utils.aoa_to_sheet(tbl);
-      XLSX.utils.book_append_sheet(wb, ws, `جدول_${idx + 1}`);
+      const typedRows = tbl.map((row, rIdx) =>
+        row.map((cell) => (rIdx === 0 ? cell : parseExcelCell(cell)))
+      );
+      const ws = XLSX.utils.aoa_to_sheet(typedRows);
+      formatSheet(ws, typedRows);
+      XLSX.utils.book_append_sheet(wb, ws, makeUniqueSheetName(parsed.tableNames[idx] || `جدول_${idx + 1}`, idx));
     });
   } else {
-    const rows: string[][] = [[parsed.title]];
+    const rows: Array<Array<string | number>> = [['القسم / البند', 'التفاصيل / القيمة']];
     parsed.sections.forEach((s) => {
-      rows.push([s.heading]);
-      s.paragraphs.forEach((p) => rows.push([p]));
-      s.bullets.forEach((b) => rows.push([b]));
+      if (s.heading) rows.push([s.heading, '']);
+      s.paragraphs.forEach((p) => {
+        const cIdx = p.indexOf(':');
+        if (cIdx > 1 && cIdx < 40) {
+          rows.push([p.slice(0, cIdx).trim(), parseExcelCell(p.slice(cIdx + 1).trim())]);
+        } else {
+          rows.push(['نص', p]);
+        }
+      });
+      s.bullets.forEach((b) => rows.push(['بند', b]));
     });
     const ws = XLSX.utils.aoa_to_sheet(rows);
+    formatSheet(ws, rows);
     XLSX.utils.book_append_sheet(wb, ws, 'البيانات');
   }
 
