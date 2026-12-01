@@ -21,6 +21,7 @@ import {
   buildPptxFile,
   buildPptxFromUploadedTemplate,
   buildSlidePdfFile,
+  extractEditableChartsFromText,
   extractFileContent,
   generateSlidesStructure,
   generateStudioAudioPreview,
@@ -31,6 +32,7 @@ import {
   parseHtmlDocument,
   parseHtmlToSlides,
   pptxChatReply,
+  runSlideOverflowGuard,
   saveUploadedStudioAudio,
   startHtmlToVideoRender,
 } from './server/studio_engine.ts';
@@ -1490,32 +1492,27 @@ async function startServer() {
 
     const t0 = Date.now();
     try {
-      const { slides, provider } = await generateSlidesStructure({
+      const incCharts = Boolean(body.inc_charts);
+      const chartType = String(body.chart_type || 'auto');
+      const overflowEnabled = body.overflow_detection !== false;
+      const { slides: generatedSlides, provider } = await generateSlidesStructure({
         text,
         numSlides,
         ptype,
         titleOverride: title,
+        incCharts,
+        chartType,
       });
 
+      const slidesBeforeGuard: SlideItem[] = [...generatedSlides];
       if (body.inc_tables && extractedTables.length > 0) {
         extractedTables.slice(0, 2).forEach((tbl, idx) => {
-          slides.push({
+          slidesBeforeGuard.push({
             title: `جدول البيانات ${idx + 1}`,
             bullets: [],
             slide_type: 'table',
             table_data: tbl,
           });
-        });
-      }
-
-      if (body.inc_charts) {
-        slides.push({
-          title: 'المؤشرات والتمثيل البياني',
-          bullets: [],
-          slide_type: 'chart',
-          chart_title: 'مؤشر الإنجاز',
-          chart_labels: ['المحور الأول', 'المحور الثاني', 'المحور الثالث', 'المحور الرابع'],
-          chart_values: [88, 76, 94, 85],
         });
       }
 
@@ -1535,7 +1532,36 @@ async function startServer() {
 
       const customTemplates = getAllStudioCanvaTemplates(body.canva_template_data);
       const uploadedTemplateId = String(body.uploaded_template_id || '').trim();
-      const hasUploadedTpl = uploadedTemplateId && getUploadedPptxTemplate(uploadedTemplateId);
+      const uploadedTplEntry = uploadedTemplateId ? getUploadedPptxTemplate(uploadedTemplateId) : null;
+      const hasUploadedTpl = Boolean(uploadedTemplateId && uploadedTplEntry);
+
+      const tplMeta = uploadedTplEntry?.meta;
+      const tplRecSlide =
+        tplMeta && tplMeta.slides_summary[tplMeta.recommended_content_slide_index]
+          ? tplMeta.slides_summary[tplMeta.recommended_content_slide_index]
+          : null;
+      const tplWIn = tplMeta?.width_in || 10;
+      const tplHIn = tplMeta?.height_in || 5.625;
+
+      const overflowRes = runSlideOverflowGuard(slidesBeforeGuard, {
+        enabled: overflowEnabled,
+        bodyFontSize,
+        hasImages: allImgs.length > 1,
+        titleBoxW: tplRecSlide?.title_box ? tplRecSlide.title_box.w * tplWIn : 8.3,
+        titleBoxH: tplRecSlide?.title_box ? tplRecSlide.title_box.h * tplHIn : 0.72,
+        bodyBoxW: tplRecSlide?.body_box ? tplRecSlide.body_box.w * tplWIn : 8.55,
+        bodyBoxH: tplRecSlide?.body_box ? tplRecSlide.body_box.h * tplHIn : 3.55,
+      });
+      const slides = overflowRes.slides;
+      const chartsGeneratedCount = slides.filter(
+        (sl) =>
+          sl.slide_type === 'chart' &&
+          Array.isArray(sl.chart_labels) &&
+          sl.chart_labels.length > 0 &&
+          ((Array.isArray(sl.chart_series) && sl.chart_series.length > 0) ||
+            (Array.isArray(sl.chart_values) && sl.chart_values.length > 0))
+      ).length;
+
       const built = hasUploadedTpl
         ? await buildPptxFromUploadedTemplate({
             templateId: uploadedTemplateId,
@@ -1586,8 +1612,8 @@ async function startServer() {
         operation: `إنشاء عرض PowerPoint (${slides.length} شريحة)`,
         stages: [
           { key: 'extract', stage: '1. تحليل النص المدخل', shortName: 'التحليل', duration_ms: Math.round(elapsed * 0.2) },
-          { key: 'ai', stage: '2. توليد الشرائح بالذكاء', shortName: 'التوليد', duration_ms: Math.round(elapsed * 0.45) },
-          { key: 'charts', stage: '3. تطبيق الألوان والرسوم', shortName: 'التنسيق', duration_ms: 18 },
+          { key: 'ai', stage: '2. توليد الشرائح والرسوم', shortName: 'التوليد', duration_ms: Math.round(elapsed * 0.45) },
+          { key: 'charts', stage: '3. فحص Overflow والرسوم الأصلية', shortName: 'الفحص', duration_ms: 18 },
           { key: 'render', stage: '4. تصدير ملف PPTX', shortName: 'التصدير', duration_ms: Math.round(elapsed * 0.35) },
         ],
         wordCount,
@@ -1604,6 +1630,8 @@ async function startServer() {
         slides,
         num_slides: slides.length,
         theme_applied: built.themeName,
+        charts_generated_count: chartsGeneratedCount,
+        overflow_report: overflowRes.report,
         pipeline_metrics: metrics,
       });
     } catch (err) {
@@ -2045,7 +2073,13 @@ async function startServer() {
     let slides: SlideItem[] = Array.isArray(body.slides) ? body.slides : [];
     let parsedHtmlTheme: ReturnType<typeof parseHtmlToSlides>['htmlTheme'] = null;
     const t0 = Date.now();
+    try {
     let provider = 'Canva Design Engine';
+
+    const incCharts = Boolean(body.inc_charts);
+    const chartType = String(body.chart_type || 'auto');
+    const overflowEnabled = body.overflow_detection !== false;
+    const bodyFontSize = Number(body.body_font_size || 22) || 22;
 
     if (htmlCode) {
       const parsedHtml = parseHtmlToSlides(htmlCode, body.title ? String(body.title) : undefined);
@@ -2060,6 +2094,8 @@ async function startServer() {
           numSlides: Number(body.num_slides || 6) || 6,
           ptype: String(body.ptype || 'general'),
           titleOverride: title,
+          incCharts,
+          chartType,
         });
         slides = resGen.slides;
         provider = resGen.provider;
@@ -2087,6 +2123,11 @@ async function startServer() {
           },
         ];
       }
+    } else if (incCharts && text && !slides.some((sl) => sl.slide_type === 'chart')) {
+      const extraCharts = extractEditableChartsFromText(text, chartType, title);
+      if (extraCharts.length > 0) {
+        slides = [...slides, ...extraCharts];
+      }
     }
 
     const rawCover = body.cover_data && typeof body.cover_data === 'object' ? body.cover_data : null;
@@ -2096,7 +2137,38 @@ async function startServer() {
     ];
 
     const uploadedTemplateId = String(body.uploaded_template_id || '').trim();
-    const hasUploadedTpl = uploadedTemplateId && getUploadedPptxTemplate(uploadedTemplateId);
+    const uploadedTplEntry = uploadedTemplateId ? getUploadedPptxTemplate(uploadedTemplateId) : null;
+    const hasUploadedTpl = Boolean(uploadedTemplateId && uploadedTplEntry);
+
+    const tplMeta = uploadedTplEntry?.meta;
+    const tplRecSlide =
+      tplMeta && tplMeta.slides_summary[tplMeta.recommended_content_slide_index]
+        ? tplMeta.slides_summary[tplMeta.recommended_content_slide_index]
+        : null;
+    const tplWIn = tplMeta?.width_in || 10;
+    const tplHIn = tplMeta?.height_in || 5.625;
+
+    const overflowRes = runSlideOverflowGuard(slides, {
+      enabled: overflowEnabled && !htmlCode,
+      bodyFontSize,
+      hasImages: allImgs.length > 1,
+      titleBoxW: tplRecSlide?.title_box ? tplRecSlide.title_box.w * tplWIn : 8.3,
+      titleBoxH: tplRecSlide?.title_box ? tplRecSlide.title_box.h * tplHIn : 0.72,
+      bodyBoxW: tplRecSlide?.body_box ? tplRecSlide.body_box.w * tplWIn : 8.55,
+      bodyBoxH: tplRecSlide?.body_box ? tplRecSlide.body_box.h * tplHIn : 3.55,
+    });
+    if (!htmlCode) {
+      slides = overflowRes.slides;
+    }
+    const chartsGeneratedCount = slides.filter(
+      (sl) =>
+        sl.slide_type === 'chart' &&
+        Array.isArray(sl.chart_labels) &&
+        sl.chart_labels.length > 0 &&
+        ((Array.isArray(sl.chart_series) && sl.chart_series.length > 0) ||
+          (Array.isArray(sl.chart_values) && sl.chart_values.length > 0))
+    ).length;
+
     const built = hasUploadedTpl
       ? await buildPptxFromUploadedTemplate({
           templateId: uploadedTemplateId,
@@ -2114,7 +2186,7 @@ async function startServer() {
             : null,
           templateImages: allImgs,
           fontName: String(body.font_name || ''),
-          bodyFontSize: Number(body.body_font_size || 22) || 22,
+          bodyFontSize,
           filenamePrefix: title,
           clearTemplateContent: body.clear_template_content !== false,
           contentSlideIndex:
@@ -2138,7 +2210,7 @@ async function startServer() {
             : null,
           templateImages: allImgs,
           fontName: String(body.font_name || ''),
-          bodyFontSize: Number(body.body_font_size || 22) || 22,
+          bodyFontSize,
           filenamePrefix: title,
           layoutOverride: tpl?.layout,
           htmlTheme: parsedHtmlTheme,
@@ -2152,7 +2224,7 @@ async function startServer() {
       stages: [
         { key: 'extract', stage: '1. تحميل الشرائح والهوية', shortName: 'التحميل', duration_ms: 14 },
         { key: 'ai', stage: '2. تنسيق النصوص العربية', shortName: 'التنسيق', duration_ms: 16 },
-        { key: 'charts', stage: '3. تطبيق ألوان كانفا', shortName: 'القالب', duration_ms: 18 },
+        { key: 'charts', stage: '3. تطبيق الألوان والرسوم', shortName: 'القالب', duration_ms: 18 },
         { key: 'render', stage: '4. تصدير ملف PPTX', shortName: 'التصدير', duration_ms: elapsed },
       ],
       wordCount,
@@ -2167,8 +2239,14 @@ async function startServer() {
       slides,
       num_slides: slides.length,
       applied_design: tpl || { id: templateId, name: built.themeName },
+      charts_generated_count: chartsGeneratedCount,
+      overflow_report: overflowRes.report,
       pipeline_metrics: metrics,
     });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: msg });
+    }
   });
 
   app.post('/api/pptx/analyze_pptx', upload.single('file'), async (req, res) => {

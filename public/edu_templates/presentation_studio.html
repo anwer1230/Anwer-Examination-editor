@@ -185,14 +185,26 @@
                       <option value="Calibri">Calibri</option>
                     </select>
                   </div>
-                  <div class="col-6 col-md-3 d-flex flex-column justify-content-end pb-1">
+                  <div class="col-12 col-md-3 d-flex flex-column justify-content-end pb-1">
                     <div class="form-check form-check-sm mb-1">
                       <input type="checkbox" id="pptxIncTables" class="form-check-input">
                       <label for="pptxIncTables" class="form-check-label small">تضمين جداول ذكية</label>
                     </div>
+                    <div class="form-check form-check-sm mb-1">
+                      <input type="checkbox" id="pptxIncCharts" class="form-check-input" checked>
+                      <label for="pptxIncCharts" class="form-check-label small fw-bold text-primary">رسوم بيانية (Chart أصلية قابلة للتعديل)</label>
+                    </div>
+                    <div class="mb-1">
+                      <select id="pptxChartType" class="form-select form-select-sm py-0" style="font-size:0.74rem;" title="نوع الرسم البياني">
+                        <option value="auto">نوع الرسم: تلقائي ذكي</option>
+                        <option value="bar">أعمدة (Bar Chart)</option>
+                        <option value="line">خطي (Line Chart)</option>
+                        <option value="pie">دائري (Pie Chart)</option>
+                      </select>
+                    </div>
                     <div class="form-check form-check-sm">
-                      <input type="checkbox" id="pptxIncCharts" class="form-check-input">
-                      <label for="pptxIncCharts" class="form-check-label small">تضمين رسوم بيانية</label>
+                      <input type="checkbox" id="pptxOverflowGuard" class="form-check-input" checked>
+                      <label for="pptxOverflowGuard" class="form-check-label small text-success fw-bold">فحص تجاوز الصناديق (Overflow Detection)</label>
                     </div>
                   </div>
                 </div>
@@ -1242,6 +1254,8 @@
                   </a>
                 </div>
               </div>
+              <!-- تقرير فحص الحدود والرسوم البيانية الأصلية -->
+              <div id="pptxQualityReportBox" class="mb-2" style="display:none;"></div>
               <!-- معاينة الشرائح أو الفيديو الناتج -->
               <div id="pptxVideoPreviewBox" class="border rounded-3 p-3 bg-dark text-white text-center mb-2" style="display:none"></div>
               <div id="pptxSlidesPreview" class="border rounded-3 p-3 bg-light" style="max-height:260px;overflow-y:auto"></div>
@@ -1885,7 +1899,32 @@
             infoEl.textContent = `${filename}${tblNote} · مصنف Excel منسّق`;
           } else {
             const themeUsed = labelOverride || (d.applied_design && d.applied_design.name) || d.theme_applied || _pptxSelectedThemeLabel;
-            infoEl.textContent = `${_pptxCurrentSlides.length} شريحة · ${filename} · التصميم: ${themeUsed}`;
+            const chartsNote = d.charts_generated_count > 0 ? ` · ${d.charts_generated_count} Chart أصلية` : '';
+            infoEl.textContent = `${_pptxCurrentSlides.length} شريحة${chartsNote} · ${filename} · التصميم: ${themeUsed}`;
+          }
+        }
+
+        const qBox = document.getElementById('pptxQualityReportBox');
+        if (qBox) {
+          const badges = [];
+          if (d.charts_generated_count > 0) {
+            badges.push(`<span class="badge bg-primary bg-opacity-10 text-primary border border-primary border-opacity-25 px-2 py-1"><i class="fas fa-chart-bar me-1"></i>${d.charts_generated_count} رسم بياني PowerPoint أصلي قابل للتعديل بـ Excel</span>`);
+          }
+          if (d.overflow_report && d.overflow_report.enabled) {
+            const ov = d.overflow_report;
+            if (ov.overflows_detected > 0) {
+              badges.push(`<span class="badge bg-warning text-dark border border-warning px-2 py-1"><i class="fas fa-shield-alt me-1"></i>Overflow Detection: فُحصت ${ov.checked_slides} شرائح وعولج ${ov.overflows_detected} تجاوز تلقائياً (${ov.font_adjustments} ضبط خط، ${ov.auto_splits} تقسيم شرائح)</span>`);
+            } else {
+              badges.push(`<span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25 px-2 py-1"><i class="fas fa-check-double me-1"></i>Overflow Detection: فُحصت ${ov.checked_slides} شرائح — جميع الصناديق متوازنة بدون تجاوز</span>`);
+            }
+          }
+          if (badges.length) {
+            qBox.style.display = 'flex';
+            qBox.className = 'mb-2 d-flex flex-wrap gap-2';
+            qBox.innerHTML = badges.join('');
+          } else {
+            qBox.style.display = 'none';
+            qBox.innerHTML = '';
           }
         }
 
@@ -1910,14 +1949,19 @@
           if (_pptxCurrentSlides.length > 0 && !isDocx && !isXlsx && !isVideo) {
             preview.style.display = 'block';
             preview.innerHTML = '<div class="fw-bold small text-muted mb-2">معاينة الشرائح الجاهزة:</div>' +
-              _pptxCurrentSlides.map((s, i) => `
+              _pptxCurrentSlides.map((s, i) => {
+                const chartBadge = s.slide_type === 'chart' ? `<span class="badge bg-info text-dark ms-1" style="font-size:0.65rem;">Chart أصلية (${_pptxEsc(s.chart_type || 'bar')})</span>` : '';
+                const ovBadge = s.overflow_fixed ? `<span class="badge bg-success bg-opacity-75 ms-1" style="font-size:0.65rem;">محمي من Overflow</span>` : '';
+                return `
                 <div class="d-flex align-items-start gap-2 p-2 mb-1 rounded bg-white border">
                   <span class="badge bg-primary flex-shrink-0">${typeIcons[s.slide_type] || '📄'} ${i + 1}</span>
                   <div class="overflow-hidden flex-grow-1">
-                    <div class="fw-bold small text-truncate">${_pptxEsc(s.title || 'شريحة')}</div>
+                    <div class="fw-bold small text-truncate">${_pptxEsc(s.title || 'شريحة')}${chartBadge}${ovBadge}</div>
                     ${s.bullets && s.bullets.length ? `<div class="text-muted small" style="font-size:0.75rem">${_pptxEsc(s.bullets.slice(0, 2).join(' • '))}</div>` : ''}
+                    ${s.slide_type === 'chart' && s.chart_labels ? `<div class="text-muted small" style="font-size:0.74rem">${_pptxEsc((s.chart_labels || []).slice(0, 4).join(' · '))}</div>` : ''}
                   </div>
-                </div>`).join('');
+                </div>`;
+              }).join('');
           } else {
             preview.style.display = 'none';
             preview.innerHTML = '';
@@ -2127,6 +2171,8 @@
             ptype: document.getElementById('pptxPtype').value,
             inc_tables: document.getElementById('pptxIncTables').checked,
             inc_charts: document.getElementById('pptxIncCharts').checked,
+            chart_type: document.getElementById('pptxChartType')?.value || 'auto',
+            overflow_detection: document.getElementById('pptxOverflowGuard') ? document.getElementById('pptxOverflowGuard').checked : true,
             theme_color: useUploadedTpl ? _uploadedPptxTemplate.meta.template_id : _pptxSelectedTheme,
             canva_template_id: useUploadedTpl ? undefined : _pptxSelectedTheme,
             canva_template_data: useUploadedTpl ? undefined : (slimTpl || undefined),
@@ -4201,6 +4247,9 @@
               title: titleVal || (tplName + ' - عرض احترافي'),
               num_slides: parseInt(document.getElementById('pptxNumSlides') ? document.getElementById('pptxNumSlides').value : '6', 10) || 6,
               ptype: document.getElementById('pptxPtype') ? document.getElementById('pptxPtype').value : 'general',
+              inc_charts: document.getElementById('pptxIncCharts') ? document.getElementById('pptxIncCharts').checked : false,
+              chart_type: document.getElementById('pptxChartType')?.value || 'auto',
+              overflow_detection: document.getElementById('pptxOverflowGuard') ? document.getElementById('pptxOverflowGuard').checked : true,
               font_name: document.getElementById('pptxFontName') ? document.getElementById('pptxFontName').value : '',
               body_font_size: parseInt(document.getElementById('pptxFontSize') ? document.getElementById('pptxFontSize').value : '22', 10) || 22,
               cover_data: coverData,

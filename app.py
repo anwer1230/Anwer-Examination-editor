@@ -844,6 +844,136 @@ def html_to_word_bytes(
 # ==============================================================================
 
 
+def _col_letter(idx: int) -> str:
+    res = ""
+    n = idx + 1
+    while n > 0:
+        n, rem = divmod(n - 1, 26)
+        res = chr(65 + rem) + res
+    return res
+
+
+def _build_minimal_chart_xlsx_bytes(labels: List[str], series: List[Dict[str, Any]]) -> bytes:
+    shared_rows: List[str] = []
+    # Header row
+    hdr_cells = ['<c r="A1" t="inlineStr"><is><t>الفئة</t></is></c>']
+    for si, sr in enumerate(series, start=1):
+        col = _col_letter(si)
+        hdr_cells.append(f'<c r="{col}1" t="inlineStr"><is><t>{xml_escape(str(sr.get("name") or f"S{si}"))}</t></is></c>')
+    shared_rows.append(f'<row r="1">{"".join(hdr_cells)}</row>')
+
+    for ri, lbl in enumerate(labels, start=2):
+        row_cells = [f'<c r="A{ri}" t="inlineStr"><is><t>{xml_escape(str(lbl))}</t></is></c>']
+        for si, sr in enumerate(series, start=1):
+            col = _col_letter(si)
+            vals = sr.get("values") or []
+            val = vals[ri - 2] if (ri - 2) < len(vals) else 0
+            try:
+                num = float(val)
+            except Exception:
+                num = 0.0
+            row_cells.append(f'<c r="{col}{ri}"><v>{num}</v></c>')
+        shared_rows.append(f'<row r="{ri}">{"".join(row_cells)}</row>')
+
+    sheet_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(shared_rows)}</sheetData></worksheet>'
+    )
+    wb_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        '<sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>'
+    )
+    wb_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+        '</Relationships>'
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+        '</Relationships>'
+    )
+    ct_xml = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '</Types>'
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zx:
+        zx.writestr("[Content_Types].xml", ct_xml)
+        zx.writestr("_rels/.rels", root_rels)
+        zx.writestr("xl/workbook.xml", wb_xml)
+        zx.writestr("xl/_rels/workbook.xml.rels", wb_rels)
+        zx.writestr("xl/worksheets/sheet1.xml", sheet_xml)
+    return buf.getvalue()
+
+
+def _build_ooxml_chart_xml(
+    chart_type: str,
+    chart_title: str,
+    labels: List[str],
+    series: List[Dict[str, Any]],
+    palette_hex: List[str],
+) -> str:
+    n_cats = max(1, len(labels))
+    cat_pts = "".join(f'<c:pt idx="{i}"><c:v>{xml_escape(str(lbl))}</c:v></c:pt>' for i, lbl in enumerate(labels))
+    ctype = (chart_type or "bar").lower()
+    ser_xml_parts: List[str] = []
+    for si, sr in enumerate(series):
+        col = _col_letter(si + 1)
+        sname = str(sr.get("name") or f"S{si + 1}")
+        vals = sr.get("values") or []
+        val_pts = "".join(f'<c:pt idx="{i}"><c:v>{float(vals[i]) if i < len(vals) else 0}</c:v></c:pt>' for i in range(n_cats))
+        fill_hex = (palette_hex[si % len(palette_hex)] if palette_hex else "1E3A8A").lstrip("#")
+        ser_xml_parts.append(
+            f'<c:ser><c:idx val="{si}"/><c:order val="{si}"/>'
+            f'<c:tx><c:strRef><c:f>Sheet1!${col}$1</c:f><c:strCache><c:ptCount val="1"/><c:pt idx="0"><c:v>{xml_escape(sname)}</c:v></c:pt></c:strCache></c:strRef></c:tx>'
+            + (f'<c:spPr><a:solidFill><a:srgbClr val="{fill_hex}"/></a:solidFill></c:spPr>' if ctype != "pie" else "")
+            + f'<c:cat><c:strRef><c:f>Sheet1!$A$2:$A${n_cats + 1}</c:f><c:strCache><c:ptCount val="{n_cats}"/>{cat_pts}</c:strCache></c:strRef></c:cat>'
+            f'<c:val><c:numRef><c:f>Sheet1!${col}$2:${col}${n_cats + 1}</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val="{n_cats}"/>{val_pts}</c:numCache></c:numRef></c:val>'
+            '</c:ser>'
+        )
+    ser_block = "".join(ser_xml_parts)
+    if ctype == "pie":
+        plot_inner = f'<c:pieChart><c:varyColors val="1"/>{ser_block}</c:pieChart>'
+    elif ctype == "line":
+        plot_inner = (
+            f'<c:lineChart><c:grouping val="standard"/>{ser_block}<c:axId val="1001"/><c:axId val="1002"/></c:lineChart>'
+            '<c:catAx><c:axId val="1001"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="1002"/></c:catAx>'
+            '<c:valAx><c:axId val="1002"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:crossAx val="1001"/></c:valAx>'
+        )
+    else:
+        plot_inner = (
+            f'<c:barChart><c:barDir val="col"/><c:grouping val="clustered"/><c:varyColors val="0"/>{ser_block}<c:axId val="1001"/><c:axId val="1002"/></c:barChart>'
+            '<c:catAx><c:axId val="1001"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="b"/><c:crossAx val="1002"/></c:catAx>'
+            '<c:valAx><c:axId val="1002"/><c:scaling><c:orientation val="minMax"/></c:scaling><c:delete val="0"/><c:axPos val="l"/><c:crossAx val="1001"/></c:valAx>'
+        )
+    title_block = (
+        f'<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang="ar-SA" sz="1300" b="1"/><a:t>{xml_escape(chart_title)}</a:t></a:r></a:p></c:rich></c:tx><c:overlay val="0"/></c:title>'
+        if chart_title else '<c:autoTitleDeleted val="1"/>'
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<c:chartSpace xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<c:chart>{title_block}<c:plotArea><c:layout/>{plot_inner}</c:plotArea>'
+        '<c:legend><c:legendPos val="b"/><c:overlay val="0"/></c:legend>'
+        '<c:plotVisOnly val="1"/></c:chart>'
+        '<c:externalData r:id="rId1"><c:autoUpdate val="0"/></c:externalData>'
+        '</c:chartSpace>'
+    )
+
+
 def build_pptx_bytes(slides: List[Dict[str, Any]], theme_colors: Optional[Dict[str, str]] = None) -> bytes:
     c = theme_colors or EDU_CANVA_TEMPLATES[3]["colors"]
     primary = normalize_hex(c.get("primary", "#0F2942"), "0F2942")
@@ -855,17 +985,71 @@ def build_pptx_bytes(slides: List[Dict[str, Any]], theme_colors: Optional[Dict[s
     if not slides:
         slides = [{"title": "عرض تقديمي احترافي", "bullets": ["محتوى جاهز"]}]
 
-    slide_xmls: List[str] = []
+    slide_entries: List[Tuple[str, Optional[int]]] = []
+    chart_parts: List[Tuple[int, bytes, bytes, bytes]] = []
+    chart_seq = 0
+
     for idx, sl in enumerate(slides):
         is_cover = idx == 0 or sl.get("slide_type") == "title"
         s_bg = primary if is_cover else bg
         s_title = clean_text(sl.get("title", f"شريحة {idx + 1}"))
-        bullets = [clean_text(str(b)) for b in (sl.get("bullets") or []) if clean_text(str(b))][:12]
-        body_text = "\n".join(f"• {b}" for b in bullets) if bullets else s_title
+        title_pt = int(sl.get("adjusted_title_font_pt") or (28 if is_cover else 24))
+        body_pt = int(sl.get("adjusted_body_font_pt") or 18)
 
         title_color = text_light if is_cover else primary
         body_color = accent if is_cover else text_dark
-        slide_xmls.append(f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+        is_chart = (
+            sl.get("slide_type") == "chart"
+            and isinstance(sl.get("chart_labels"), list)
+            and len(sl.get("chart_labels") or []) > 0
+        )
+
+        body_or_chart_xml = ""
+        bound_chart_id: Optional[int] = None
+        if is_chart:
+            chart_seq += 1
+            bound_chart_id = chart_seq
+            labels = [str(l) for l in (sl.get("chart_labels") or [])[:10]]
+            raw_series = sl.get("chart_series")
+            if not isinstance(raw_series, list) or not raw_series:
+                raw_series = [{"name": sl.get("chart_title") or "القيم", "values": sl.get("chart_values") or []}]
+            c_xml = _build_ooxml_chart_xml(
+                str(sl.get("chart_type") or "bar"),
+                str(sl.get("chart_title") or s_title),
+                labels,
+                raw_series,
+                [primary, accent, "0EA5E9", "10B981"],
+            ).encode("utf-8")
+            x_bytes = _build_minimal_chart_xlsx_bytes(labels, raw_series)
+            c_rels = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet{chart_seq}.xlsx"/>'
+                "</Relationships>"
+            ).encode("utf-8")
+            chart_parts.append((chart_seq, c_xml, c_rels, x_bytes))
+            body_or_chart_xml = (
+                '<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="4" name="EditableChart"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+                '<p:xfrm><a:off x="550000" y="1300000"/><a:ext cx="8044000" cy="3450000"/></p:xfrm>'
+                '<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+                '<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="rIdChart1"/>'
+                '</a:graphicData></a:graphic></p:graphicFrame>'
+            )
+        else:
+            bullets = [clean_text(str(b)) for b in (sl.get("bullets") or []) if clean_text(str(b))][:12]
+            body_text = "\n".join(f"• {b}" for b in bullets) if bullets else s_title
+            body_or_chart_xml = (
+                '<p:sp><p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>'
+                '<p:spPr><a:xfrm><a:off x="457200" y="1350000"/><a:ext cx="8229600" cy="3400000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>'
+                '<p:txBody><a:bodyPr wrap="square" rtlCol="1"><a:normAutofit/></a:bodyPr><a:lstStyle/>'
+                + "".join(
+                    f'<a:p><a:pPr algn="r" rtl="1"/><a:r><a:rPr lang="ar-SA" sz="{body_pt * 100}"><a:solidFill><a:srgbClr val="{body_color}"/></a:solidFill></a:rPr><a:t>{xml_escape(line)}</a:t></a:r></a:p>'
+                    for line in body_text.splitlines()
+                )
+                + "</p:txBody></p:sp>"
+            )
+
+        s_xml = f"""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:sld xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld>
     <p:bg><p:bgPr><a:solidFill><a:srgbClr val="{s_bg}"/></a:solidFill><a:effectLst/></p:bgPr></p:bg>
@@ -875,23 +1059,20 @@ def build_pptx_bytes(slides: List[Dict[str, Any]], theme_colors: Optional[Dict[s
       <p:sp>
         <p:nvSpPr><p:cNvPr id="2" name="Title"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
         <p:spPr><a:xfrm><a:off x="457200" y="320000"/><a:ext cx="8229600" cy="820000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
-        <p:txBody><a:bodyPr rtlCol="1"/><a:lstStyle/><a:p><a:pPr algn="r" rtl="1"/><a:r><a:rPr lang="ar-SA" sz="2800" b="1"><a:solidFill><a:srgbClr val="{title_color}"/></a:solidFill></a:rPr><a:t>{xml_escape(s_title)}</a:t></a:r></a:p></p:txBody>
+        <p:txBody><a:bodyPr wrap="square" rtlCol="1"/><a:lstStyle/><a:p><a:pPr algn="r" rtl="1"/><a:r><a:rPr lang="ar-SA" sz="{title_pt * 100}" b="1"><a:solidFill><a:srgbClr val="{title_color}"/></a:solidFill></a:rPr><a:t>{xml_escape(s_title)}</a:t></a:r></a:p></p:txBody>
       </p:sp>
-      <p:sp>
-        <p:nvSpPr><p:cNvPr id="3" name="Body"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
-        <p:spPr><a:xfrm><a:off x="457200" y="1350000"/><a:ext cx="8229600" cy="3400000"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr>
-        <p:txBody><a:bodyPr rtlCol="1"/><a:lstStyle/>{"".join(f'<a:p><a:pPr algn="r" rtl="1"/><a:r><a:rPr lang="ar-SA" sz="1800"><a:solidFill><a:srgbClr val="{body_color}"/></a:solidFill></a:rPr><a:t>{xml_escape(line)}</a:t></a:r></a:p>' for line in body_text.splitlines())}</p:txBody>
-      </p:sp>
+      {body_or_chart_xml}
     </p:spTree>
   </p:cSld>
-</p:sld>""")
+</p:sld>"""
+        slide_entries.append((s_xml, bound_chart_id))
 
     pres_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<p:presentation xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">'
         '<p:sldMasterIdLst><p:sldMasterId id="2147483648" r:id="rIdMaster"/></p:sldMasterIdLst>'
         '<p:sldIdLst>'
-        + "".join(f'<p:sldId id="{256 + i}" r:id="rIdS{i}"/>' for i in range(1, len(slide_xmls) + 1))
+        + "".join(f'<p:sldId id="{256 + i}" r:id="rIdS{i}"/>' for i in range(1, len(slide_entries) + 1))
         + '</p:sldIdLst><p:sldSz cx="9144000" cy="5143500" type="screen16x9"/><p:notesSz cx="6858000" cy="9144000"/></p:presentation>'
     )
     pres_rels = (
@@ -900,7 +1081,7 @@ def build_pptx_bytes(slides: List[Dict[str, Any]], theme_colors: Optional[Dict[s
         '<Relationship Id="rIdMaster" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="slideMasters/slideMaster1.xml"/>'
         + "".join(
             f'<Relationship Id="rIdS{i}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide{i}.xml"/>'
-            for i in range(1, len(slide_xmls) + 1)
+            for i in range(1, len(slide_entries) + 1)
         )
         + "</Relationships>"
     )
@@ -927,23 +1108,22 @@ def build_pptx_bytes(slides: List[Dict[str, Any]], theme_colors: Optional[Dict[s
         '<Relationship Id="rIdMaster" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideMaster" Target="../slideMasters/slideMaster1.xml"/>'
         "</Relationships>"
     )
-    slide_rels = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
-        '<Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
-        "</Relationships>"
-    )
     ct_xml = (
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
         '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
         '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
         '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>'
         '<Override PartName="/ppt/presentation.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.presentation.main+xml"/>'
         '<Override PartName="/ppt/slideMasters/slideMaster1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideMaster+xml"/>'
         '<Override PartName="/ppt/slideLayouts/slideLayout1.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slideLayout+xml"/>'
         + "".join(
             f'<Override PartName="/ppt/slides/slide{i}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>'
-            for i in range(1, len(slide_xmls) + 1)
+            for i in range(1, len(slide_entries) + 1)
+        )
+        + "".join(
+            f'<Override PartName="/ppt/charts/chart{cid}.xml" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>'
+            for cid, _, _, _ in chart_parts
         )
         + "</Types>"
     )
@@ -964,9 +1144,23 @@ def build_pptx_bytes(slides: List[Dict[str, Any]], theme_colors: Optional[Dict[s
         zf.writestr("ppt/slideMasters/_rels/slideMaster1.xml.rels", master_rels)
         zf.writestr("ppt/slideLayouts/slideLayout1.xml", layout_xml)
         zf.writestr("ppt/slideLayouts/_rels/slideLayout1.xml.rels", layout_rels)
-        for i, s_xml in enumerate(slide_xmls, start=1):
+        for i, (s_xml, cid) in enumerate(slide_entries, start=1):
             zf.writestr(f"ppt/slides/slide{i}.xml", s_xml)
-            zf.writestr(f"ppt/slides/_rels/slide{i}.xml.rels", slide_rels)
+            s_rels = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                '<Relationship Id="rIdLayout" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slideLayout" Target="../slideLayouts/slideLayout1.xml"/>'
+                + (
+                    f'<Relationship Id="rIdChart1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/chart{cid}.xml"/>'
+                    if cid is not None else ""
+                )
+                + "</Relationships>"
+            )
+            zf.writestr(f"ppt/slides/_rels/slide{i}.xml.rels", s_rels)
+        for cid, c_xml, c_rels, x_bytes in chart_parts:
+            zf.writestr(f"ppt/charts/chart{cid}.xml", c_xml)
+            zf.writestr(f"ppt/charts/_rels/chart{cid}.xml.rels", c_rels)
+            zf.writestr(f"ppt/embeddings/Microsoft_Excel_Worksheet{cid}.xlsx", x_bytes)
     return buf.getvalue()
 
 
@@ -1024,7 +1218,143 @@ def html_to_slides(html: str) -> List[Dict[str, Any]]:
     return slides
 
 
-def split_text_to_slides(text: str, title_override: str = "", num_slides: int = 7) -> List[Dict[str, Any]]:
+def extract_editable_charts_from_text(text: str, preferred_chart_type: str = "auto", title_hint: str = "") -> List[Dict[str, Any]]:
+    norm = str(text or "").translate(str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,"))
+    lines = [ln.strip() for ln in norm.splitlines() if ln.strip()]
+    labels: List[str] = []
+    values: List[float] = []
+    heading = title_hint or "المؤشرات الرقمية والتمثيل البياني"
+    for ln in lines:
+        clean = re.sub(r"^[-•●▪\d.)]+\s*", "", ln).strip()
+        m = re.match(r"^([^\d:：=\-—–()]{2,48}?)\s*(?:[:：=\-—–]|بنسبة|بمقدار|بلغ|بلغت)\s*(-?\d+(?:\.\d+)?)\s*(?:%|٪)?", clean)
+        if m:
+            labels.append(m.group(1).strip()[:32])
+            values.append(float(m.group(2)))
+    if len(labels) < 2:
+        return []
+    pref = (preferred_chart_type or "auto").lower()
+    ctype = pref if pref in ("bar", "line", "pie") else ("pie" if 95 <= sum(values[:6]) <= 105 and len(values) <= 6 else "bar")
+    return [{
+        "title": heading[:64],
+        "bullets": [],
+        "slide_type": "chart",
+        "chart_type": ctype,
+        "chart_title": heading[:48],
+        "chart_labels": labels[:10],
+        "chart_values": values[:10],
+        "chart_series": [{"name": heading[:28], "values": values[:10]}],
+    }]
+
+
+def run_slide_overflow_guard(
+    slides: List[Dict[str, Any]],
+    body_font_size: int = 18,
+    enabled: bool = True,
+    box_w_in: float = 8.55,
+    box_h_in: float = 3.55,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    if not enabled:
+        return slides, {
+            "enabled": False,
+            "checked_slides": len(slides),
+            "overflows_detected": 0,
+            "font_adjustments": 0,
+            "auto_splits": 0,
+            "all_clear": True,
+            "items": [],
+        }
+    out: List[Dict[str, Any]] = []
+    items: List[Dict[str, Any]] = []
+    ov_count = 0
+    font_adj = 0
+    splits = 0
+
+    def est_lines(txt: str, pt: int, w_in: float) -> int:
+        cpl = max(8, int((w_in - 0.14) / max(0.055, (pt * 0.49) / 72)))
+        total = 0
+        for part in (txt or "").splitlines() or [""]:
+            total += max(1, (len(part) + cpl - 1) // cpl)
+        return total
+
+    def est_h(bullets_list: List[str], pt: int) -> Tuple[float, int]:
+        lh = (pt * 1.34) / 72.0
+        sa = (6 if pt <= 16 else 10) / 72.0
+        tot_l = 0
+        h = 0.12
+        for b in bullets_list:
+            lc = est_lines(f"• {b}", pt, box_w_in)
+            tot_l += lc
+            h += lc * lh + sa
+        return round(h, 2), tot_l
+
+    for idx, sl in enumerate(slides):
+        s = dict(sl)
+        is_cov = idx == 0 or s.get("slide_type") == "title"
+        bullets = [str(b).strip() for b in (s.get("bullets") or []) if str(b).strip()]
+        if is_cov or s.get("slide_type") in ("chart", "table") or not bullets:
+            out.append(s)
+            continue
+        base_pt = max(12, min(30, int(body_font_size or 18)))
+        h0, l0 = est_h(bullets, base_pt)
+        if h0 <= box_h_in:
+            s["adjusted_body_font_pt"] = base_pt
+            out.append(s)
+            continue
+        ov_count += 1
+        fitted = False
+        for pt in range(base_pt, 11, -1):
+            hi, _ = est_h(bullets, pt)
+            if hi <= box_h_in:
+                s["adjusted_body_font_pt"] = pt
+                s["overflow_fixed"] = True
+                font_adj += 1
+                fitted = True
+                items.append({"slide_index": len(out) + 1, "title": s.get("title", ""), "action": "scaled_font", "original_font_pt": base_pt, "final_font_pt": pt})
+                out.append(s)
+                break
+        if not fitted:
+            split_pt = max(13, min(base_pt, 15))
+            chunks: List[List[str]] = []
+            cur: List[str] = []
+            for b in bullets:
+                cand = cur + [b]
+                if cur and est_h(cand, split_pt)[0] > box_h_in:
+                    chunks.append(cur)
+                    cur = [b]
+                else:
+                    cur = cand
+            if cur:
+                chunks.append(cur)
+            splits += max(1, len(chunks) - 1)
+            for ci, ch in enumerate(chunks):
+                ns = dict(s)
+                if ci > 0:
+                    ns["title"] = f"{s.get('title', '')} (تابع {ci + 1})"
+                    ns["slide_type"] = "content"
+                ns["bullets"] = ch
+                ns["adjusted_body_font_pt"] = split_pt
+                ns["overflow_fixed"] = True
+                out.append(ns)
+            items.append({"slide_index": len(out), "title": s.get("title", ""), "action": "split_slide", "original_font_pt": base_pt, "final_font_pt": split_pt})
+
+    return out, {
+        "enabled": True,
+        "checked_slides": len(out),
+        "overflows_detected": ov_count,
+        "font_adjustments": font_adj,
+        "auto_splits": splits,
+        "all_clear": ov_count == 0,
+        "items": items,
+    }
+
+
+def split_text_to_slides(
+    text: str,
+    title_override: str = "",
+    num_slides: int = 7,
+    inc_charts: bool = False,
+    chart_type: str = "auto",
+) -> List[Dict[str, Any]]:
     clean = (text or "").strip()
     target_count = max(3, min(24, int(num_slides or 7)))
     lines = [ln.strip() for ln in clean.splitlines() if ln.strip()]
@@ -1039,19 +1369,38 @@ def split_text_to_slides(text: str, title_override: str = "", num_slides: int = 
         "bullets": [b[:110] for b in content_lines[:3]] if content_lines else ["نظرة عامة", "المحاور الرئيسية"],
         "slide_type": "title",
     }]
-    rem_slots = max(1, target_count - 2)
+    extracted_charts = extract_editable_charts_from_text(clean, chart_type, first_title) if inc_charts else []
+    chart_budget = len(extracted_charts) if extracted_charts else (1 if inc_charts else 0)
+    rem_slots = max(1, target_count - 2 - chart_budget)
     if content_lines:
         chunk_sz = max(1, (len(content_lines) + rem_slots - 1) // rem_slots)
         for i in range(0, len(content_lines), chunk_sz):
-            if len(slides) >= target_count - 1:
+            if len(slides) >= target_count - 1 - chart_budget:
                 break
             chunk = content_lines[i:i + chunk_sz]
             stitle = chunk[0] if len(chunk[0]) <= 58 else f"المحور {len(slides)}"
-            bullets = chunk[1:7] if len(chunk) > 1 else chunk
-            slides.append({"title": stitle, "bullets": [b[:150] for b in bullets], "slide_type": "content"})
+            bullets = chunk[1:16] if len(chunk) > 1 else chunk
+            slides.append({"title": stitle, "bullets": [b[:260] for b in bullets], "slide_type": "content"})
     else:
-        for i in range(1, target_count - 1):
+        for i in range(1, target_count - 1 - chart_budget):
             slides.append({"title": f"المحور الرئيسي {i}", "bullets": ["تفاصيل وعناصر المحور"], "slide_type": "content"})
+    if inc_charts:
+        if extracted_charts:
+            slides.extend(extracted_charts)
+        else:
+            c_sl = [s for s in slides if s.get("slide_type") != "title"]
+            lbls = [str(s.get("title") or f"محور {i+1}")[:22] for i, s in enumerate(c_sl[:5])] or ["المقدمة", "المحتوى", "النتائج"]
+            vals = [max(1, len(s.get("bullets") or [])) for s in c_sl[:5]] or [2, 3, 2]
+            slides.append({
+                "title": "توزيع محاور العرض وكثافة العناصر",
+                "bullets": [],
+                "slide_type": "chart",
+                "chart_type": chart_type if chart_type in ("bar", "line", "pie") else "bar",
+                "chart_title": "عدد النقاط لكل محور",
+                "chart_labels": lbls,
+                "chart_values": vals,
+                "chart_series": [{"name": "النقاط الرئيسية", "values": vals}],
+            })
     slides.append({"title": "الخلاصة والتوصيات", "bullets": ["تلخيص أبرز النتائج", "شكراً لحسن المتابعة"], "slide_type": "closing"})
     return slides
 
@@ -1372,6 +1721,8 @@ def build_pptx_from_uploaded_template(
         return p
 
     out_slides: List[Tuple[str, bytes, bytes]] = []
+    tpl_chart_parts: List[Tuple[int, bytes, bytes, bytes]] = []
+    tpl_chart_seq = 0
     for i, sl in enumerate(target_slides):
         si = pick_src(i)
         s_root = ET.fromstring(src_slides[si])
@@ -1413,15 +1764,17 @@ def build_pptx_from_uploaded_template(
                     sp_tree.remove(sp)
 
             title_txt = str(sl.get("title") or f"شريحة {i + 1}")
-            bullets = [str(b).strip() for b in (sl.get("bullets") or []) if str(b).strip()][:9]
+            bullets = [str(b).strip() for b in (sl.get("bullets") or []) if str(b).strip()][:10]
             is_cov = i == 0
+            eff_title_pt = int(sl.get("adjusted_title_font_pt") or (30 if is_cov else 24))
+            eff_body_pt = int(sl.get("adjusted_body_font_pt") or (16 if is_cov else bsize))
 
             def set_tx(sp_el: Optional[ET.Element], paras: List[ET.Element], fallback_y: float, fallback_h: float, name_lbl: str) -> None:
                 if sp_el is None:
                     sp_el = ET.fromstring(
                         f'<p:sp xmlns:p="{_PPTX_NS["p"]}" xmlns:a="{_PPTX_NS["a"]}"><p:nvSpPr><p:cNvPr id="{900 + i}" name="{name_lbl}"/><p:cNvSpPr txBox="1"/><p:nvPr/></p:nvSpPr>'
                         f'<p:spPr><a:xfrm><a:off x="{int(cx * 0.07)}" y="{int(cy * fallback_y)}"/><a:ext cx="{int(cx * 0.86)}" cy="{int(cy * fallback_h)}"/></a:xfrm><a:prstGeom pr="rect"><a:avLst/></a:prstGeom><a:noFill/></p:spPr>'
-                        f'<p:txBody><a:bodyPr wrap="square" rtlCol="1"/><a:lstStyle/></p:txBody></p:sp>'
+                        f'<p:txBody><a:bodyPr wrap="square" rtlCol="1"><a:normAutofit/></a:bodyPr><a:lstStyle/></p:txBody></p:sp>'
                     )
                     sp_tree.append(sp_el)
                 txb = sp_el.find("p:txBody", _PPTX_NS)
@@ -1429,14 +1782,58 @@ def build_pptx_from_uploaded_template(
                     txb = ET.SubElement(sp_el, f"{{{_PPTX_NS['p']}}}txBody")
                 for ch in list(txb):
                     txb.remove(ch)
-                ET.SubElement(txb, f"{{{_PPTX_NS['a']}}}bodyPr", {"wrap": "square", "rtlCol": "1"})
+                bp = ET.SubElement(txb, f"{{{_PPTX_NS['a']}}}bodyPr", {"wrap": "square", "rtlCol": "1"})
+                ET.SubElement(bp, f"{{{_PPTX_NS['a']}}}normAutofit")
                 ET.SubElement(txb, f"{{{_PPTX_NS['a']}}}lstStyle")
                 for pr in paras:
                     txb.append(pr)
 
-            set_tx(t_sp, [make_para(title_txt, 30 if is_cov else 24, prim_hex, True, "ctr" if is_cov else "r")], 0.25 if is_cov else 0.06, 0.16, f"Title_{i+1}")
-            if bullets:
-                set_tx(b_sp, [make_para(b if is_cov else f"• {b}", 16 if is_cov else bsize, "0F172A", is_cov, "ctr" if is_cov else "r") for b in bullets], 0.5 if is_cov else 0.24, 0.65, f"Body_{i+1}")
+            set_tx(t_sp, [make_para(title_txt, eff_title_pt, prim_hex, True, "ctr" if is_cov else "r")], 0.25 if is_cov else 0.06, 0.16, f"Title_{i+1}")
+            is_chart = (
+                sl.get("slide_type") == "chart"
+                and isinstance(sl.get("chart_labels"), list)
+                and len(sl.get("chart_labels") or []) > 0
+            )
+            if is_chart:
+                if b_sp is not None:
+                    sp_tree.remove(b_sp)
+                tpl_chart_seq += 1
+                labels = [str(l) for l in (sl.get("chart_labels") or [])[:10]]
+                raw_series = sl.get("chart_series")
+                if not isinstance(raw_series, list) or not raw_series:
+                    raw_series = [{"name": sl.get("chart_title") or "القيم", "values": sl.get("chart_values") or []}]
+                c_xml = _build_ooxml_chart_xml(
+                    str(sl.get("chart_type") or "bar"),
+                    str(sl.get("chart_title") or title_txt),
+                    labels,
+                    raw_series,
+                    meta.get("colors", ["#1E3A8A", "#F59E0B", "#0EA5E9"]),
+                ).encode("utf-8")
+                x_bytes = _build_minimal_chart_xlsx_bytes(labels, raw_series)
+                c_rels = (
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                    f'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet_tpl_{tpl_chart_seq}.xlsx"/>'
+                    "</Relationships>"
+                ).encode("utf-8")
+                tpl_chart_parts.append((tpl_chart_seq, c_xml, c_rels, x_bytes))
+                ch_rid = f"rIdTplChart{tpl_chart_seq}"
+                ET.SubElement(r_root, f"{{{_PPTX_NS['rel']}}}Relationship", {
+                    "Id": ch_rid,
+                    "Type": "http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart",
+                    "Target": f"../charts/chart_tpl_{tpl_chart_seq}.xml",
+                })
+                gf_el = ET.fromstring(
+                    f'<p:graphicFrame xmlns:p="{_PPTX_NS["p"]}" xmlns:a="{_PPTX_NS["a"]}" xmlns:r="{_PPTX_NS["r"]}">'
+                    f'<p:nvGraphicFramePr><p:cNvPr id="{950 + tpl_chart_seq}" name="EditableChart_{tpl_chart_seq}"/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr>'
+                    f'<p:xfrm><a:off x="{int(cx * 0.07)}" y="{int(cy * 0.23)}"/><a:ext cx="{int(cx * 0.86)}" cy="{int(cy * 0.67)}"/></p:xfrm>'
+                    f'<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart">'
+                    f'<c:chart xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart" r:id="{ch_rid}"/>'
+                    f'</a:graphicData></a:graphic></p:graphicFrame>'
+                )
+                sp_tree.append(gf_el)
+            elif bullets:
+                set_tx(b_sp, [make_para(b if is_cov else f"• {b}", eff_body_pt, "0F172A", is_cov, "ctr" if is_cov else "r") for b in bullets], 0.5 if is_cov else 0.24, 0.65, f"Body_{i+1}")
             elif b_sp is not None:
                 sp_tree.remove(b_sp)
 
@@ -1470,6 +1867,16 @@ def build_pptx_from_uploaded_template(
             "PartName": f"/ppt/slides/{sname}",
             "ContentType": "application/vnd.openxmlformats-officedocument.presentationml.slide+xml",
         })
+    for cid, _, _, _ in tpl_chart_parts:
+        ET.SubElement(ct_root, f"{{{_PPTX_NS['ct']}}}Override", {
+            "PartName": f"/ppt/charts/chart_tpl_{cid}.xml",
+            "ContentType": "application/vnd.openxmlformats-officedocument.drawingml.chart+xml",
+        })
+    if tpl_chart_parts and not any((el.attrib.get("Extension") or "").lower() == "xlsx" for el in ct_root.findall(f"{{{_PPTX_NS['ct']}}}Default")):
+        ET.SubElement(ct_root, f"{{{_PPTX_NS['ct']}}}Default", {
+            "Extension": "xlsx",
+            "ContentType": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        })
 
     out_buf = io.BytesIO()
     with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as zout:
@@ -1481,6 +1888,10 @@ def build_pptx_from_uploaded_template(
         for sname, s_bytes, r_bytes in out_slides:
             zout.writestr(f"ppt/slides/{sname}", s_bytes)
             zout.writestr(f"ppt/slides/_rels/{sname}.rels", r_bytes)
+        for cid, c_xml, c_rels, x_bytes in tpl_chart_parts:
+            zout.writestr(f"ppt/charts/chart_tpl_{cid}.xml", c_xml)
+            zout.writestr(f"ppt/charts/_rels/chart_tpl_{cid}.xml.rels", c_rels)
+            zout.writestr(f"ppt/embeddings/Microsoft_Excel_Worksheet_tpl_{cid}.xlsx", x_bytes)
     return out_buf.getvalue(), f"قالب مرفوع: {meta.get('name', 'مخصص')}"
 
 
@@ -1686,6 +2097,11 @@ def dispatch_api(method: str, path: str, body: Dict[str, Any], query: Dict[str, 
     if method == "POST" and norm_path in ("/api/pptx/html_to_pptx", "/api/pptx/generate", "/api/pptx/canva/apply_template"):
         html_str = str(body.get("html") or "").strip()
         slides = body.get("slides") if isinstance(body.get("slides"), list) else []
+        inc_charts = bool(body.get("inc_charts"))
+        chart_type = str(body.get("chart_type") or "auto")
+        overflow_enabled = body.get("overflow_detection", True) is not False
+        body_font_size = int(body.get("body_font_size") or 22)
+
         if html_str:
             slides = html_to_slides(html_str)
         elif not slides and body.get("text"):
@@ -1693,7 +2109,17 @@ def dispatch_api(method: str, path: str, body: Dict[str, Any], query: Dict[str, 
                 str(body["text"]),
                 str(body.get("title") or "").strip(),
                 int(body.get("num_slides") or 7),
+                inc_charts=inc_charts,
+                chart_type=chart_type,
             )
+
+        slides, overflow_report = run_slide_overflow_guard(
+            slides,
+            body_font_size=body_font_size,
+            enabled=overflow_enabled and not bool(html_str),
+        )
+        charts_generated_count = sum(1 for sl in slides if sl.get("slide_type") == "chart" and sl.get("chart_labels"))
+
         uploaded_tpl_id = str(body.get("uploaded_template_id") or "").strip()
         tid = str(body.get("canva_template_id") or body.get("template_id") or body.get("theme_color") or "")
         all_tpls = EDU_CANVA_TEMPLATES + _read_json(STUDIO_CANVA_CUSTOM_FILE, [])
@@ -1703,7 +2129,7 @@ def dispatch_api(method: str, path: str, body: Dict[str, Any], query: Dict[str, 
                 uploaded_tpl_id,
                 slides,
                 font_name=str(body.get("font_name") or ""),
-                body_font_size=int(body.get("body_font_size") or 17),
+                body_font_size=body_font_size,
                 clear_template_content=body.get("clear_template_content", True) is not False,
                 content_slide_index=int(body.get("template_content_slide_idx", -1)),
             )
@@ -1719,6 +2145,8 @@ def dispatch_api(method: str, path: str, body: Dict[str, Any], query: Dict[str, 
             "slides": slides,
             "num_slides": len(slides),
             "theme_applied": theme_label,
+            "charts_generated_count": charts_generated_count,
+            "overflow_report": overflow_report,
         }, ensure_ascii=False).encode("utf-8")
 
     # Download routes

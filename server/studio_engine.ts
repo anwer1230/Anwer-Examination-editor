@@ -49,6 +49,11 @@ export interface HtmlExtractedTheme {
   borderTopColor?: string;
 }
 
+export interface SlideChartSeries {
+  name: string;
+  values: number[];
+}
+
 export interface SlideItem {
   title: string;
   bullets: string[];
@@ -61,11 +66,39 @@ export interface SlideItem {
   diagram?: SlideDiagram;
   image_data?: string;
   table_data?: string[][];
-  chart_type?: string;
+  chart_type?: 'bar' | 'line' | 'pie' | string;
   chart_labels?: string[];
   chart_values?: number[];
+  chart_series?: SlideChartSeries[];
   chart_title?: string;
   notes?: string;
+  adjusted_title_font_pt?: number;
+  adjusted_body_font_pt?: number;
+  adjusted_para_space_pt?: number;
+  overflow_fixed?: boolean;
+}
+
+export interface OverflowReportItem {
+  slide_index: number;
+  title: string;
+  area: 'title' | 'body';
+  estimated_height_in: number;
+  available_height_in: number;
+  estimated_lines: number;
+  max_lines: number;
+  action: 'none' | 'scaled_font' | 'split_slide';
+  original_font_pt: number;
+  final_font_pt: number;
+}
+
+export interface OverflowReport {
+  enabled: boolean;
+  checked_slides: number;
+  overflows_detected: number;
+  font_adjustments: number;
+  auto_splits: number;
+  all_clear: boolean;
+  items: OverflowReportItem[];
 }
 
 export interface ThemeColors {
@@ -540,20 +573,597 @@ export function buildPipelineMetrics(opts: {
   };
 }
 
+function normalizeArabicDigits(input: string): string {
+  const arabicNums = '٠١٢٣٤٥٦٧٨٩';
+  const easternNums = '۰۱۲۳۴۵۶۷۸۹';
+  return String(input || '')
+    .replace(/[٠-٩]/g, (d) => String(arabicNums.indexOf(d)))
+    .replace(/[۰-۹]/g, (d) => String(easternNums.indexOf(d)))
+    .replace(/٫/g, '.')
+    .replace(/٬/g, '');
+}
+
+function inferChartType(labels: string[], values: number[], preferred?: string): 'bar' | 'line' | 'pie' {
+  const pref = String(preferred || 'auto').toLowerCase();
+  if (pref === 'bar' || pref === 'line' || pref === 'pie') return pref;
+  const joined = labels.join(' ');
+  const isTimeSeries =
+    labels.length >= 3 &&
+    (/^(20\d{2}|19\d{2}|14\d{2})$/.test(labels[0].trim()) ||
+      /ربع|شهر|يناير|فبراير|مارس|أبريل|مايو|يونيو|يوليو|أغسطس|سبتمبر|أكتوبر|نوفمبر|ديسمبر|Q[1-4]|عام|سنة/i.test(joined));
+  if (isTimeSeries) return 'line';
+  const sum = values.reduce((a, b) => a + Math.abs(b), 0);
+  if (labels.length >= 2 && labels.length <= 6 && sum >= 95 && sum <= 105) return 'pie';
+  return 'bar';
+}
+
+export function extractEditableChartsFromText(
+  text: string,
+  preferredChartType: string = 'auto',
+  titleHint: string = ''
+): SlideItem[] {
+  const normalized = normalizeArabicDigits(text);
+  const lines = normalized
+    .split(/\r?\n+/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  const charts: SlideItem[] = [];
+
+  // 1) Check pipe/tab-delimited numeric tables first (supports multi-series)
+  let tableBlock: string[][] = [];
+  let blockHeading = titleHint || 'تحليل البيانات والمؤشرات';
+  const flushTableBlock = () => {
+    if (tableBlock.length >= 3) {
+      const header = tableBlock[0];
+      const dataRows = tableBlock.slice(1).filter((r) => r.length >= 2);
+      const labels: string[] = [];
+      const seriesCount = Math.min(4, Math.max(1, (header.length || 2) - 1));
+      const seriesValues: number[][] = Array.from({ length: seriesCount }, () => []);
+      for (const row of dataRows.slice(0, 10)) {
+        const lbl = row[0].trim();
+        if (!lbl) continue;
+        const nums = Array.from({ length: seriesCount }, (_v, idx) => {
+          const raw = (row[idx + 1] || '').replace(/[^\d.-]/g, '');
+          const n = parseFloat(raw);
+          return Number.isFinite(n) ? n : NaN;
+        });
+        if (nums.some((n) => Number.isFinite(n))) {
+          labels.push(lbl.slice(0, 32));
+          nums.forEach((n, si) => seriesValues[si].push(Number.isFinite(n) ? n : 0));
+        }
+      }
+      if (labels.length >= 2) {
+        const series: SlideChartSeries[] = seriesValues.map((vals, si) => ({
+          name: (header[si + 1] || `السلسلة ${si + 1}`).trim().slice(0, 28),
+          values: vals,
+        }));
+        const cType = inferChartType(labels, series[0].values, preferredChartType);
+        charts.push({
+          title: blockHeading.slice(0, 64),
+          bullets: [],
+          slide_type: 'chart',
+          chart_type: cType,
+          chart_title: blockHeading.slice(0, 48),
+          chart_labels: labels,
+          chart_values: series[0].values,
+          chart_series: series,
+        });
+      }
+    }
+    tableBlock = [];
+  };
+
+  for (const line of lines) {
+    if (/^[|].*[|]$/.test(line) || (line.includes('|') && line.split('|').length >= 2) || line.includes('\t')) {
+      const sep = line.includes('|') ? '|' : '\t';
+      const cols = line
+        .split(sep)
+        .map((c) => c.trim())
+        .filter((c, i, arr) => !(c === '' && (i === 0 || i === arr.length - 1)));
+      if (cols.every((c) => /^[-:]+$/.test(c))) continue;
+      if (cols.length >= 2) {
+        tableBlock.push(cols);
+        continue;
+      }
+    }
+    flushTableBlock();
+    if (!/\d/.test(line) && line.length <= 65) {
+      blockHeading = line.replace(/[:：\-•●]+$/, '').trim() || blockHeading;
+    }
+  }
+  flushTableBlock();
+  if (charts.length > 0) return charts.slice(0, 2);
+
+  // 2) Extract Label: Number / Label - 85% / Label (42) pairs grouped by heading
+  interface MetricGroup {
+    heading: string;
+    labels: string[];
+    values: number[];
+  }
+  const groups: MetricGroup[] = [];
+  let currentGroup: MetricGroup = {
+    heading: titleHint || 'المؤشرات الرقمية والتمثيل البياني',
+    labels: [],
+    values: [],
+  };
+
+  const pushGroup = () => {
+    if (currentGroup.labels.length >= 2) {
+      groups.push(currentGroup);
+    }
+    currentGroup = {
+      heading: 'مؤشرات الأداء والمقارنة',
+      labels: [],
+      values: [],
+    };
+  };
+
+  const candidateClauses = lines.flatMap((ln) =>
+    ln.length > 90 ? ln.split(/[،؛]\s*/).map((s) => s.trim()).filter(Boolean) : [ln]
+  );
+
+  for (const clause of candidateClauses) {
+    const clean = clause.replace(/^[-•●▪\d.)]+\s*/, '').trim();
+    if (!clean) continue;
+
+    // Heading candidate without digits
+    if (!/\d/.test(clean) && clean.length >= 4 && clean.length <= 68) {
+      if (currentGroup.labels.length >= 2) {
+        pushGroup();
+      }
+      currentGroup.heading = clean.replace(/[:：]+$/, '').trim();
+      continue;
+    }
+
+    // Match: "Label: 85.5%" or "Label - 120" or "Label = 450" or "Label بنسبة 78%" or "Label (88%)"
+    const m =
+      clean.match(/^([^\d:：=\-—–()]{2,48}?)\s*(?:[:：=\-—–]|بنسبة|بمقدار|بلغت|بلغ|تصل إلى|بقيمة|نحو)\s*(-?\d+(?:\.\d+)?)\s*(?:%|٪|ألف|مليون|ريال|دولار|نقطة|طالب|مشروع)?\b/i) ||
+      clean.match(/^([^\d()]{2,44}?)\s*\((-?\d+(?:\.\d+)?)\s*(?:%|٪)?\)/i) ||
+      clean.match(/^((?:20\d{2}|14\d{2}|Q[1-4]))\s*[:：\-—–]\s*(-?\d+(?:\.\d+)?)/i);
+
+    if (m) {
+      const label = m[1].replace(/[:：\-—–]+$/, '').trim();
+      const val = parseFloat(m[2]);
+      if (label.length >= 2 && Number.isFinite(val)) {
+        if (currentGroup.labels.length >= 8) {
+          pushGroup();
+        }
+        currentGroup.labels.push(label.slice(0, 32));
+        currentGroup.values.push(val);
+      }
+    }
+  }
+  pushGroup();
+
+  for (const g of groups.slice(0, 2)) {
+    const cType = inferChartType(g.labels, g.values, preferredChartType);
+    charts.push({
+      title: g.heading.slice(0, 64),
+      bullets: [],
+      slide_type: 'chart',
+      chart_type: cType,
+      chart_title: g.heading.slice(0, 48),
+      chart_labels: g.labels,
+      chart_values: g.values,
+      chart_series: [{ name: g.heading.slice(0, 28) || 'القيم', values: g.values }],
+    });
+  }
+
+  return charts;
+}
+
+function wrapMeasureLineCount(text: string, boxWidthIn: number, fontSizePt: number): number {
+  const clean = String(text || '').trim();
+  if (!clean) return 1;
+  // Average glyph width in inches calibrated for Arabic + Latin proportional fonts (Dubai/Cairo/Arial)
+  const avgCharWIn = Math.max(0.055, (fontSizePt * 0.49) / 72);
+  const usableWIn = Math.max(1.2, boxWidthIn - 0.14);
+  const maxCharsPerLine = Math.max(8, Math.floor(usableWIn / avgCharWIn));
+
+  const hardLines = clean.split(/\r?\n/);
+  let totalLines = 0;
+  for (const hl of hardLines) {
+    const words = hl.trim().split(/\s+/).filter(Boolean);
+    if (words.length === 0) {
+      totalLines += 1;
+      continue;
+    }
+    let curLen = 0;
+    let linesForPara = 1;
+    for (const w of words) {
+      const wLen = w.length;
+      if (curLen === 0) {
+        if (wLen > maxCharsPerLine) {
+          linesForPara += Math.floor((wLen - 1) / maxCharsPerLine);
+          curLen = wLen % maxCharsPerLine || maxCharsPerLine;
+        } else {
+          curLen = wLen;
+        }
+      } else if (curLen + 1 + wLen <= maxCharsPerLine) {
+        curLen += 1 + wLen;
+      } else {
+        linesForPara += 1;
+        if (wLen > maxCharsPerLine) {
+          linesForPara += Math.floor((wLen - 1) / maxCharsPerLine);
+          curLen = wLen % maxCharsPerLine || maxCharsPerLine;
+        } else {
+          curLen = wLen;
+        }
+      }
+    }
+    totalLines += linesForPara;
+  }
+  return Math.max(1, totalLines);
+}
+
+function estimateBulletsHeightIn(
+  bullets: string[],
+  boxWidthIn: number,
+  fontSizePt: number,
+  paraSpacePt: number
+): { totalHeightIn: number; totalLines: number } {
+  const lineHeightIn = (fontSizePt * 1.34) / 72;
+  const spaceAfterIn = paraSpacePt / 72;
+  let totalLines = 0;
+  let totalHeightIn = 0.12; // top/bottom text box margin
+  for (const b of bullets) {
+    const lineCnt = wrapMeasureLineCount(`◆ ${b}`, boxWidthIn, fontSizePt);
+    totalLines += lineCnt;
+    totalHeightIn += lineCnt * lineHeightIn + spaceAfterIn;
+  }
+  return {
+    totalHeightIn: Math.round(totalHeightIn * 100) / 100,
+    totalLines,
+  };
+}
+
+function splitLongBulletIfNeeded(bullet: string, maxChars: number = 220): string[] {
+  const clean = bullet.trim();
+  if (clean.length <= maxChars) return [clean];
+  const parts = clean
+    .split(/(?<=[.،؛!?])\s+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (parts.length <= 1) {
+    const mid = Math.ceil(clean.length / 2);
+    const sp = clean.indexOf(' ', mid);
+    if (sp > 20 && sp < clean.length - 15) {
+      return [clean.slice(0, sp).trim(), clean.slice(sp + 1).trim()];
+    }
+    return [clean];
+  }
+  const merged: string[] = [];
+  let acc = '';
+  for (const p of parts) {
+    if (!acc) acc = p;
+    else if (acc.length + 1 + p.length <= maxChars) acc += ' ' + p;
+    else {
+      merged.push(acc);
+      acc = p;
+    }
+  }
+  if (acc) merged.push(acc);
+  return merged;
+}
+
+export function runSlideOverflowGuard(
+  slides: SlideItem[],
+  opts?: {
+    enabled?: boolean;
+    bodyFontSize?: number;
+    hasImages?: boolean;
+    titleBoxW?: number;
+    titleBoxH?: number;
+    bodyBoxW?: number;
+    bodyBoxH?: number;
+  }
+): { slides: SlideItem[]; report: OverflowReport } {
+  const enabled = opts?.enabled !== false;
+  const baseBodyPt = Math.max(12, Math.min(34, opts?.bodyFontSize || 18));
+  const titleBoxW = opts?.titleBoxW || 8.3;
+  const titleBoxH = opts?.titleBoxH || 0.72;
+  const defaultBodyW = opts?.bodyBoxW || 8.55;
+  const defaultBodyH = opts?.bodyBoxH || 3.55;
+
+  const reportItems: OverflowReportItem[] = [];
+  const outSlides: SlideItem[] = [];
+  let overflowsDetected = 0;
+  let fontAdjustments = 0;
+  let autoSplits = 0;
+
+  if (!enabled) {
+    return {
+      slides: slides.map((s) => ({ ...s })),
+      report: {
+        enabled: false,
+        checked_slides: slides.length,
+        overflows_detected: 0,
+        font_adjustments: 0,
+        auto_splits: 0,
+        all_clear: true,
+        items: [],
+      },
+    };
+  }
+
+  for (let idx = 0; idx < slides.length; idx++) {
+    const s = { ...slides[idx] };
+    const isCover = idx === 0 || s.slide_type === 'title';
+
+    // 1) Check Title Box Overflow
+    const baseTitlePt = isCover ? 30 : 21;
+    const titleLinesAtBase = wrapMeasureLineCount(s.title || '', isCover ? 8.3 : titleBoxW, baseTitlePt);
+    const titleLineHIn = (baseTitlePt * 1.28) / 72;
+    const availTitleH = isCover ? 1.05 : titleBoxH;
+    const estTitleH = Math.round(titleLinesAtBase * titleLineHIn * 100) / 100;
+    if (estTitleH > availTitleH) {
+      let scaledTitlePt = baseTitlePt;
+      const minTitlePt = isCover ? 22 : 16;
+      while (scaledTitlePt > minTitlePt) {
+        scaledTitlePt -= 1;
+        const lc = wrapMeasureLineCount(s.title || '', isCover ? 8.3 : titleBoxW, scaledTitlePt);
+        if (lc * ((scaledTitlePt * 1.28) / 72) <= availTitleH) break;
+      }
+      s.adjusted_title_font_pt = scaledTitlePt;
+      s.overflow_fixed = true;
+      overflowsDetected += 1;
+      fontAdjustments += 1;
+      reportItems.push({
+        slide_index: outSlides.length + 1,
+        title: s.title || `شريحة ${idx + 1}`,
+        area: 'title',
+        estimated_height_in: estTitleH,
+        available_height_in: availTitleH,
+        estimated_lines: titleLinesAtBase,
+        max_lines: Math.max(1, Math.floor(availTitleH / titleLineHIn)),
+        action: 'scaled_font',
+        original_font_pt: baseTitlePt,
+        final_font_pt: scaledTitlePt,
+      });
+    }
+
+    // 2) Skip body overflow checks on cover/table/chart (or check bullets if non-chart/non-table)
+    const isTable = s.slide_type === 'table' && Array.isArray(s.table_data) && s.table_data.length > 0;
+    const isChart =
+      s.slide_type === 'chart' &&
+      ((Array.isArray(s.chart_series) && s.chart_series.length > 0) ||
+        (Array.isArray(s.chart_labels) && s.chart_labels.length > 0));
+
+    if (isCover || isTable || isChart || !Array.isArray(s.bullets) || s.bullets.length === 0) {
+      outSlides.push(s);
+      continue;
+    }
+
+    const hasDiagram = Boolean(s.diagram);
+    const hasImg = Boolean(s.image_data || (opts?.hasImages && !hasDiagram));
+    const boxW = hasImg ? Math.min(defaultBodyW, 5.4) : defaultBodyW;
+    const boxH = hasDiagram ? Math.min(defaultBodyH, 1.08) : defaultBodyH;
+    const rawBullets = s.bullets.map((b) => String(b || '').trim()).filter(Boolean);
+    const normalizedBullets = rawBullets.flatMap((b) => splitLongBulletIfNeeded(b, hasImg ? 160 : 230));
+
+    const startFont = hasDiagram
+      ? Math.min(16, baseBodyPt)
+      : normalizedBullets.length >= 7
+        ? Math.max(13, baseBodyPt - 3)
+        : normalizedBullets.length >= 5
+          ? Math.max(14, baseBodyPt - 2)
+          : baseBodyPt;
+    const startSpace = normalizedBullets.length >= 6 ? 6 : 10;
+
+    const initialMeasure = estimateBulletsHeightIn(normalizedBullets, boxW, startFont, startSpace);
+    const maxLinesAtStart = Math.max(1, Math.floor((boxH - 0.12) / ((startFont * 1.34) / 72)));
+
+    if (initialMeasure.totalHeightIn <= boxH) {
+      s.bullets = normalizedBullets;
+      s.adjusted_body_font_pt = startFont;
+      s.adjusted_para_space_pt = startSpace;
+      outSlides.push(s);
+      continue;
+    }
+
+    overflowsDetected += 1;
+
+    // Stage 2: Attempt clean font & paragraph-spacing step-down down to min readable 12pt
+    let fittedFont = startFont;
+    let fittedSpace = startSpace;
+    let fitsWithScaling = false;
+    for (let pt = startFont; pt >= 12; pt -= 1) {
+      const sp = pt <= 14 ? 4 : 6;
+      const m = estimateBulletsHeightIn(normalizedBullets, boxW, pt, sp);
+      if (m.totalHeightIn <= boxH) {
+        fittedFont = pt;
+        fittedSpace = sp;
+        fitsWithScaling = true;
+        break;
+      }
+    }
+
+    if (fitsWithScaling) {
+      s.bullets = normalizedBullets;
+      s.adjusted_body_font_pt = fittedFont;
+      s.adjusted_para_space_pt = fittedSpace;
+      s.overflow_fixed = true;
+      fontAdjustments += 1;
+      reportItems.push({
+        slide_index: outSlides.length + 1,
+        title: s.title || `شريحة ${idx + 1}`,
+        area: 'body',
+        estimated_height_in: initialMeasure.totalHeightIn,
+        available_height_in: Math.round(boxH * 100) / 100,
+        estimated_lines: initialMeasure.totalLines,
+        max_lines: maxLinesAtStart,
+        action: 'scaled_font',
+        original_font_pt: startFont,
+        final_font_pt: fittedFont,
+      });
+      outSlides.push(s);
+      continue;
+    }
+
+    // Stage 3: Still overflows at 12pt -> Split cleanly into balanced continuation slides
+    const splitTargetFont = Math.max(13, Math.min(startFont, 15));
+    const splitSpace = 6;
+    const chunks: string[][] = [];
+    let currentChunk: string[] = [];
+    for (const item of normalizedBullets) {
+      const candidate = [...currentChunk, item];
+      const est = estimateBulletsHeightIn(candidate, boxW, splitTargetFont, splitSpace);
+      if (currentChunk.length > 0 && est.totalHeightIn > boxH) {
+        chunks.push(currentChunk);
+        currentChunk = [item];
+      } else {
+        currentChunk = candidate;
+      }
+    }
+    if (currentChunk.length > 0) chunks.push(currentChunk);
+
+    autoSplits += Math.max(1, chunks.length - 1);
+    const firstOutIdx = outSlides.length + 1;
+    chunks.forEach((chunk, ci) => {
+      outSlides.push({
+        ...s,
+        title: ci === 0 ? s.title : `${s.title || `شريحة ${idx + 1}`} (تابع ${ci + 1})`,
+        bullets: chunk,
+        slide_type: ci === 0 ? s.slide_type || 'content' : 'content',
+        diagram: ci === 0 ? s.diagram : undefined,
+        adjusted_body_font_pt: splitTargetFont,
+        adjusted_para_space_pt: splitSpace,
+        overflow_fixed: true,
+      });
+    });
+
+    reportItems.push({
+      slide_index: firstOutIdx,
+      title: s.title || `شريحة ${idx + 1}`,
+      area: 'body',
+      estimated_height_in: initialMeasure.totalHeightIn,
+      available_height_in: Math.round(boxH * 100) / 100,
+      estimated_lines: initialMeasure.totalLines,
+      max_lines: maxLinesAtStart,
+      action: 'split_slide',
+      original_font_pt: startFont,
+      final_font_pt: splitTargetFont,
+    });
+  }
+
+  return {
+    slides: outSlides,
+    report: {
+      enabled: true,
+      checked_slides: outSlides.length,
+      overflows_detected: overflowsDetected,
+      font_adjustments: fontAdjustments,
+      auto_splits: autoSplits,
+      all_clear: overflowsDetected === 0,
+      items: reportItems,
+    },
+  };
+}
+
+async function buildNativeChartBundle(opts: {
+  chartType: 'bar' | 'line' | 'pie' | string;
+  chartTitle: string;
+  labels: string[];
+  series: SlideChartSeries[];
+  paletteHex: string[];
+  fontFace: string;
+}): Promise<{
+  chartXml: string;
+  chartRelsXml: string;
+  xlsxBuffer: Buffer;
+}> {
+  const PptxCtor = (PptxGenJS as unknown as { default?: typeof PptxGenJS }).default || PptxGenJS;
+  const tmpPptx = new PptxCtor();
+  tmpPptx.layout = 'LAYOUT_16x9';
+  const tmpSlide = tmpPptx.addSlide();
+
+  const cTypeKey = String(opts.chartType || 'bar').toLowerCase();
+  const pptxChartType =
+    cTypeKey === 'pie'
+      ? tmpPptx.ChartType.pie
+      : cTypeKey === 'line'
+        ? tmpPptx.ChartType.line
+        : tmpPptx.ChartType.bar;
+
+  const cleanLabels = opts.labels.slice(0, 10).map((l) => String(l || '').trim() || 'فئة');
+  const seriesForPptx = (opts.series.length ? opts.series : [{ name: opts.chartTitle || 'القيم', values: [] }]).map(
+    (sr) => ({
+      name: String(sr.name || 'القيم').slice(0, 32),
+      labels: cleanLabels,
+      values: cleanLabels.map((_l, i) => {
+        const v = Number(sr.values?.[i]);
+        return Number.isFinite(v) ? v : 0;
+      }),
+    })
+  );
+
+  const colors = opts.paletteHex
+    .map((h) => stripHash(h))
+    .filter((h) => /^[0-9A-Fa-f]{6}$/.test(h));
+  const chartColors = colors.length >= 2 ? colors : ['1E3A8A', 'F59E0B', '0EA5E9', '10B981', '8B5CF6', 'EF4444'];
+
+  tmpSlide.addChart(pptxChartType, seriesForPptx, {
+    x: 0.65,
+    y: 1.25,
+    w: 8.7,
+    h: 3.75,
+    title: opts.chartTitle || '',
+    showTitle: Boolean(opts.chartTitle),
+    titleFontFace: opts.fontFace || 'Cairo',
+    titleFontSize: 13,
+    catAxisLabelFontFace: opts.fontFace || 'Cairo',
+    valAxisLabelFontFace: opts.fontFace || 'Cairo',
+    legendFontFace: opts.fontFace || 'Cairo',
+    chartColors,
+    showLegend: seriesForPptx.length > 1 || cTypeKey === 'pie',
+    legendPos: 'b',
+    showValue: cTypeKey !== 'line',
+    showPercent: cTypeKey === 'pie',
+    dataLabelFontFace: opts.fontFace || 'Cairo',
+    dataLabelFontSize: 10,
+  });
+
+  const buf = (await tmpPptx.write({ outputType: 'nodebuffer' })) as Buffer;
+  const zip = await JSZip.loadAsync(buf);
+  const chartEntry = Object.keys(zip.files).find((k) => /^ppt\/charts\/chart\d+\.xml$/i.test(k));
+  const chartRelsEntry = Object.keys(zip.files).find((k) => /^ppt\/charts\/_rels\/chart\d+\.xml\.rels$/i.test(k));
+  const xlsxEntry = Object.keys(zip.files).find((k) => /^ppt\/embeddings\/.*\.xlsx$/i.test(k));
+  if (!chartEntry || !xlsxEntry) {
+    throw new Error('تعذر بناء حزمة الرسم البياني الأصلية (chart.xml / xlsx).');
+  }
+  const chartXml = await zip.files[chartEntry].async('string');
+  const chartRelsXml = chartRelsEntry
+    ? await zip.files[chartRelsEntry].async('string')
+    : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/package" Target="../embeddings/Microsoft_Excel_Worksheet1.xlsx"/></Relationships>';
+  const xlsxBuffer = await zip.files[xlsxEntry].async('nodebuffer');
+  return { chartXml, chartRelsXml, xlsxBuffer };
+}
+
 export async function generateSlidesStructure(params: {
   text: string;
   numSlides: number;
   ptype: string;
   titleOverride?: string;
+  incCharts?: boolean;
+  chartType?: string;
 }): Promise<{ slides: SlideItem[]; provider: string }> {
   const cleanText = params.text.trim();
   const targetCount = Math.max(3, Math.min(24, params.numSlides || 7));
+  const preferredChartType = String(params.chartType || 'auto');
+  const extractedCharts = params.incCharts
+    ? extractEditableChartsFromText(cleanText, preferredChartType, params.titleOverride || '')
+    : [];
   const ai = getGeminiClient();
 
   if (ai && cleanText.length > 20) {
     try {
+      const chartInstruction = params.incCharts
+        ? `\nإذا تضمن النص أرقاماً أو إحصائيات أو نسباً أو مقارنات زمنية، فأدرج شريحة أو شريحتين من نوع "chart" ببيانات حقيقية مستخرجة من النص بالصيغة:
+{"title": "عنوان الرسم", "slide_type": "chart", "chart_type": "${preferredChartType === 'auto' ? 'bar | line | pie' : preferredChartType}", "chart_title": "عنوان فرعي", "chart_labels": ["فئة1", "فئة2"], "chart_series": [{"name": "السلسلة", "values": [10, 20]}], "bullets": []}`
+        : '';
       const prompt = `أنت مصمم عروض تقديمية احترافي باللغة العربية. حوّل النص التالي إلى هيكل عرض تقديمي من ${targetCount} شريحة لنوع (${params.ptype}).
-${params.titleOverride ? `العنوان الرئيسي المطلوب: ${params.titleOverride}` : ''}
+${params.titleOverride ? `العنوان الرئيسي المطلوب: ${params.titleOverride}` : ''}${chartInstruction}
 أعد النتيجة بصيغة JSON فقط على هيئة مصفوفة كائنات:
 [{"title": "عنوان الشريحة", "bullets": ["نقطة 1", "نقطة 2", "نقطة 3"]}]
 النص:
@@ -565,11 +1175,40 @@ ${cleanText.slice(0, 12000)}`;
       });
       const parsed = JSON.parse(resp.text || '[]');
       if (Array.isArray(parsed) && parsed.length > 0) {
-        const slides: SlideItem[] = parsed.slice(0, targetCount).map((s: Record<string, unknown>, idx: number) => ({
-          title: String(s.title || `شريحة ${idx + 1}`).trim(),
-          bullets: Array.isArray(s.bullets) ? s.bullets.map((b) => String(b).trim()).filter(Boolean) : [],
-          slide_type: idx === 0 ? 'title' : 'content',
-        }));
+        const slides: SlideItem[] = parsed.slice(0, targetCount).map((s: Record<string, unknown>, idx: number) => {
+          const isChart = String(s.slide_type || '') === 'chart' && Array.isArray(s.chart_labels) && s.chart_labels.length >= 2;
+          if (isChart) {
+            const labels = (s.chart_labels as unknown[]).map((l) => String(l || '').trim()).slice(0, 10);
+            const rawSeries = Array.isArray(s.chart_series) ? (s.chart_series as Array<Record<string, unknown>>) : [];
+            const rawVals = Array.isArray(s.chart_values) ? (s.chart_values as unknown[]).map((v) => Number(v) || 0) : [];
+            const series: SlideChartSeries[] = rawSeries.length
+              ? rawSeries.map((sr, si) => ({
+                  name: String(sr.name || `السلسلة ${si + 1}`),
+                  values: Array.isArray(sr.values) ? (sr.values as unknown[]).map((v) => Number(v) || 0).slice(0, labels.length) : [],
+                }))
+              : [{ name: String(s.chart_title || 'القيم'), values: rawVals.slice(0, labels.length) }];
+            const firstVals = series[0]?.values || [];
+            return {
+              title: String(s.title || `تحليل بياني ${idx + 1}`).trim(),
+              bullets: [],
+              slide_type: 'chart',
+              chart_type: preferredChartType !== 'auto' ? preferredChartType : inferChartType(labels, firstVals),
+              chart_title: String(s.chart_title || s.title || 'مؤشر').trim(),
+              chart_labels: labels,
+              chart_values: firstVals,
+              chart_series: series,
+            };
+          }
+          return {
+            title: String(s.title || `شريحة ${idx + 1}`).trim(),
+            bullets: Array.isArray(s.bullets) ? s.bullets.map((b) => String(b).trim()).filter(Boolean) : [],
+            slide_type: idx === 0 ? 'title' : 'content',
+          };
+        });
+        if (params.incCharts && !slides.some((sl) => sl.slide_type === 'chart') && extractedCharts.length > 0) {
+          const insertPos = Math.max(1, slides.length - 1);
+          slides.splice(insertPos, 0, ...extractedCharts);
+        }
         return { slides, provider: 'Gemini Flash' };
       }
     } catch {
@@ -601,25 +1240,52 @@ ${cleanText.slice(0, 12000)}`;
     },
   ];
 
-  const remainingSlots = Math.max(1, targetCount - 2);
+  const chartBudget = params.incCharts ? Math.max(1, extractedCharts.length) : 0;
+  const remainingSlots = Math.max(1, targetCount - 2 - chartBudget);
   if (contentLines.length > 0) {
     const chunkSize = Math.max(1, Math.ceil(contentLines.length / remainingSlots));
-    for (let i = 0; i < contentLines.length && slides.length < targetCount - 1; i += chunkSize) {
+    for (let i = 0; i < contentLines.length && slides.length < targetCount - 1 - chartBudget; i += chunkSize) {
       const chunk = contentLines.slice(i, i + chunkSize);
       const slideTitle = chunk[0].length <= 58 ? chunk[0] : `المحور ${slides.length}`;
-      const bullets = chunk.length > 1 ? chunk.slice(1, 7) : chunk;
+      const bullets = chunk.length > 1 ? chunk.slice(1, 16) : chunk;
       slides.push({
         title: slideTitle,
-        bullets: bullets.map((b) => b.slice(0, 150)),
+        bullets: bullets.map((b) => b.slice(0, 260)),
         slide_type: 'content',
       });
     }
   } else {
-    for (let i = 1; i < targetCount - 1; i++) {
+    for (let i = 1; i < targetCount - 1 - chartBudget; i++) {
       slides.push({
         title: `المحور الرئيسي ${i}`,
         bullets: ['تفاصيل وعناصر المحور', 'أبرز النقاط التنفيذية والنتائج'],
         slide_type: 'content',
+      });
+    }
+  }
+
+  if (params.incCharts) {
+    if (extractedCharts.length > 0) {
+      slides.push(...extractedCharts);
+    } else {
+      // Content-derived metric chart when incCharts is checked even without explicit numbers
+      const contentSl = slides.filter((sl) => sl.slide_type !== 'title');
+      const labels = contentSl.length >= 2
+        ? contentSl.slice(0, 6).map((sl, i) => (sl.title || `المحور ${i + 1}`).slice(0, 24))
+        : ['المقدمة والأهداف', 'المحتوى الرئيسي', 'التنفيذ', 'النتائج'];
+      const vals = contentSl.length >= 2
+        ? contentSl.slice(0, 6).map((sl) => Math.max(1, (sl.bullets || []).length))
+        : [2, 4, 3, 2];
+      const cType = preferredChartType === 'pie' || preferredChartType === 'line' ? preferredChartType : 'bar';
+      slides.push({
+        title: 'توزيع محاور العرض وكثافة العناصر',
+        bullets: [],
+        slide_type: 'chart',
+        chart_type: cType,
+        chart_title: 'عدد النقاط لكل محور في العرض',
+        chart_labels: labels,
+        chart_values: vals,
+        chart_series: [{ name: 'عدد النقاط الرئيسية', values: vals }],
       });
     }
   }
@@ -1052,13 +1718,14 @@ export async function buildPptxFile(params: {
     });
   }
 
+  const firstSlideTitlePt = firstSlide.adjusted_title_font_pt || 30;
   const hasCoverMeta = Array.isArray(firstSlide.cover_meta) && firstSlide.cover_meta.length > 0;
   coverSlide.addText(firstSlide.title || params.filenamePrefix || 'عرض تقديمي احترافي', {
     x: 0.75,
     y: firstSlide.icon && !hasCustomCover ? 1.18 : 1.42,
     w: 8.5,
     h: 1.05,
-    fontSize: 30,
+    fontSize: firstSlideTitlePt,
     bold: true,
     color: stripHash(c.text_light),
     align: 'center',
@@ -1198,7 +1865,7 @@ export async function buildPptxFile(params: {
         y: 0.28,
         w: s.icon ? 8.22 : 9.1,
         h: 0.6,
-        fontSize: 22,
+        fontSize: s.adjusted_title_font_pt || 22,
         bold: true,
         color: stripHash(c.secondary === '#3E2723' ? '#2C3E50' : c.text_dark),
         align: 'right',
@@ -1278,7 +1945,7 @@ export async function buildPptxFile(params: {
         y: 0.12,
         w: s.icon ? 8.32 : 8.95,
         h: 0.68,
-        fontSize: 21,
+        fontSize: s.adjusted_title_font_pt || 21,
         bold: true,
         color: stripHash(c.text_light),
         align: 'right',
@@ -1314,28 +1981,50 @@ export async function buildPptxFile(params: {
     } else if (
       s.slide_type === 'chart' &&
       Array.isArray(s.chart_labels) &&
-      Array.isArray(s.chart_values) &&
-      s.chart_labels.length > 0
+      s.chart_labels.length > 0 &&
+      ((Array.isArray(s.chart_series) && s.chart_series.length > 0) ||
+        (Array.isArray(s.chart_values) && s.chart_values.length > 0))
     ) {
-      slide.addChart(
-        pptx.ChartType.bar,
-        [
-          {
-            name: s.chart_title || 'القيم',
-            labels: s.chart_labels.slice(0, 10),
-            values: s.chart_values.slice(0, 10),
-          },
-        ],
-        {
-          x: 0.7,
-          y: 1.25,
-          w: 8.6,
-          h: 3.75,
-          chartColors: [stripHash(c.primary), stripHash(c.accent), stripHash(c.secondary)],
-          showLegend: true,
-          showValue: true,
-        }
-      );
+      const labels = s.chart_labels.slice(0, 10);
+      const rawSeries =
+        Array.isArray(s.chart_series) && s.chart_series.length > 0
+          ? s.chart_series
+          : [{ name: s.chart_title || 'القيم', values: s.chart_values || [] }];
+      const chartData = rawSeries.map((sr, si) => ({
+        name: String(sr.name || `السلسلة ${si + 1}`).slice(0, 32),
+        labels,
+        values: labels.map((_l, li) => {
+          const v = Number(sr.values?.[li]);
+          return Number.isFinite(v) ? v : 0;
+        }),
+      }));
+      const cTypeKey = String(s.chart_type || 'bar').toLowerCase();
+      const chartKind =
+        cTypeKey === 'pie'
+          ? pptx.ChartType.pie
+          : cTypeKey === 'line'
+            ? pptx.ChartType.line
+            : pptx.ChartType.bar;
+      slide.addChart(chartKind, chartData, {
+        x: 0.65,
+        y: 1.22,
+        w: 8.7,
+        h: 3.78,
+        title: s.chart_title || s.title || '',
+        showTitle: Boolean(s.chart_title),
+        titleFontFace: fontFace,
+        titleFontSize: 13,
+        catAxisLabelFontFace: fontFace,
+        valAxisLabelFontFace: fontFace,
+        legendFontFace: fontFace,
+        dataLabelFontFace: fontFace,
+        dataLabelFontSize: 10,
+        chartColors: [stripHash(c.primary), stripHash(c.accent), stripHash(c.secondary), '0EA5E9', '10B981', '8B5CF6'],
+        showLegend: chartData.length > 1 || cTypeKey === 'pie',
+        legendPos: 'b',
+        showValue: cTypeKey !== 'line',
+        showPercent: cTypeKey === 'pie',
+      });
     } else {
       const slideImg =
         (s.image_data && /^data:image\/(png|jpeg|jpg|webp|gif)/i.test(s.image_data) ? s.image_data : undefined) ||
@@ -1370,9 +2059,12 @@ export async function buildPptxFile(params: {
       }
 
       const rawBullets = s.bullets && s.bullets.length ? s.bullets : ['محتوى الشريحة'];
-      const effectiveSize = hasDiagram
-        ? Math.min(16, bodySize)
-        : (rawBullets.length >= 7 ? Math.max(12, bodySize - 4) : (rawBullets.length >= 5 ? Math.max(14, bodySize - 2) : bodySize));
+      const effectiveSize =
+        s.adjusted_body_font_pt ||
+        (hasDiagram
+          ? Math.min(16, bodySize)
+          : (rawBullets.length >= 7 ? Math.max(12, bodySize - 4) : (rawBullets.length >= 5 ? Math.max(14, bodySize - 2) : bodySize)));
+      const effectiveParaSpace = s.adjusted_para_space_pt ?? (rawBullets.length >= 6 ? 6 : 10);
       const bulletIconColor = isHtmlNative && params.htmlTheme?.bulletIconColor
         ? stripHash(params.htmlTheme.bulletIconColor)
         : stripHash(c.accent);
@@ -1403,7 +2095,7 @@ export async function buildPptxFile(params: {
               color: stripHash(c.text_dark),
               fontFace,
               breakLine: true,
-              paraSpaceAfter: rawBullets.length >= 6 ? 6 : 10,
+              paraSpaceAfter: effectiveParaSpace,
             },
           });
         } else {
@@ -1414,7 +2106,7 @@ export async function buildPptxFile(params: {
               color: stripHash(c.text_dark),
               fontFace,
               breakLine: true,
-              paraSpaceAfter: rawBullets.length >= 6 ? 6 : 10,
+              paraSpaceAfter: effectiveParaSpace,
             },
           });
         }
@@ -4036,7 +4728,9 @@ export async function buildPptxFromUploadedTemplate(params: {
   }
 
   let extraImgCounter = 1;
+  let extraChartCounter = 1;
   const addedImageExtensions = new Set<string>();
+  const addedChartPartNames: string[] = [];
 
   for (let i = 0; i < targetSlides.length; i++) {
     const slideData = targetSlides[i];
@@ -4161,7 +4855,9 @@ export async function buildPptxFromUploadedTemplate(params: {
     // Build Title & Body content for slide i
     const isCover = i === 0;
     const rawTitle = isCover ? (cover.title || slideData.title || meta.name) : (slideData.title || `شريحة ${i + 1}`);
-    const titleSizePt = isCover ? (rawTitle.length > 48 ? 28 : 34) : (rawTitle.length > 56 ? 20 : 24);
+    const titleSizePt =
+      slideData.adjusted_title_font_pt ||
+      (isCover ? (rawTitle.length > 48 ? 28 : 34) : (rawTitle.length > 56 ? 20 : 24));
 
     if (titleShape) {
       const tColor = pickShapeTextColorHex($s, titleShape, isCover ? '0F172A' : primaryHex);
@@ -4216,8 +4912,14 @@ export async function buildPptxFromUploadedTemplate(params: {
       );
     }
 
-    // Prepare body lines / diagram nodes / table_data
+    // Prepare body lines / diagram nodes / table_data / chart_data
     const hasTable = Array.isArray(slideData.table_data) && slideData.table_data.length > 0;
+    const hasChart =
+      slideData.slide_type === 'chart' &&
+      Array.isArray(slideData.chart_labels) &&
+      slideData.chart_labels.length > 0 &&
+      ((Array.isArray(slideData.chart_series) && slideData.chart_series.length > 0) ||
+        (Array.isArray(slideData.chart_values) && slideData.chart_values.length > 0));
     const bulletsList: string[] = [];
     if (isCover) {
       if (slideData.subtitle) bulletsList.push(slideData.subtitle);
@@ -4239,7 +4941,50 @@ export async function buildPptxFromUploadedTemplate(params: {
       }
     }
 
-    if (hasTable && slideData.table_data) {
+    if (hasChart && slideData.chart_labels) {
+      if (bodyShape) {
+        bodyShape.remove();
+        bodyShape = null;
+      }
+      const chartIdx = extraChartCounter++;
+      const chartFilename = `chart_tpl_${chartIdx}.xml`;
+      const xlsxFilename = `Microsoft_Excel_Worksheet_tpl_${chartIdx}.xlsx`;
+      const chartRid = `rIdTplChart${chartIdx}`;
+      const series =
+        Array.isArray(slideData.chart_series) && slideData.chart_series.length > 0
+          ? slideData.chart_series
+          : [{ name: slideData.chart_title || 'القيم', values: slideData.chart_values || [] }];
+
+      const bundle = await buildNativeChartBundle({
+        chartType: slideData.chart_type || 'bar',
+        chartTitle: slideData.chart_title || slideData.title || '',
+        labels: slideData.chart_labels,
+        series,
+        paletteHex: meta.colors.length ? meta.colors : ['#1E3A8A', '#F59E0B', '#0EA5E9'],
+        fontFace,
+      });
+
+      const updatedRelsXml = bundle.chartRelsXml.replace(
+        /Target="[^"]*\.xlsx"/i,
+        `Target="../embeddings/${xlsxFilename}"`
+      );
+      zip.file(`ppt/charts/${chartFilename}`, bundle.chartXml);
+      zip.file(`ppt/charts/_rels/${chartFilename}.rels`, updatedRelsXml);
+      zip.file(`ppt/embeddings/${xlsxFilename}`, bundle.xlsxBuffer);
+      addedChartPartNames.push(`/ppt/charts/${chartFilename}`);
+
+      $rels('Relationships').append(
+        `<Relationship Id="${chartRid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart" Target="../charts/${chartFilename}"/>`
+      );
+
+      const chW = Math.round(cx * 0.86);
+      const chX = Math.round((cx - chW) / 2);
+      const chY = Math.round(cy * 0.23);
+      const chH = Math.round(cy * 0.67);
+      $spTree.append(
+        `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="${++maxShapeId}" name="EditableChart_${chartIdx}" descr=""/><p:cNvGraphicFramePr/><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="${chX}" y="${chY}"/><a:ext cx="${chW}" cy="${chH}"/></p:xfrm><a:graphic xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/chart"><c:chart r:id="${chartRid}" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"/></a:graphicData></a:graphic></p:graphicFrame>`
+      );
+    } else if (hasTable && slideData.table_data) {
       if (bodyShape) {
         bodyShape.remove();
         bodyShape = null;
@@ -4263,13 +5008,16 @@ export async function buildPptxFromUploadedTemplate(params: {
       );
     } else if (bulletsList.length > 0) {
       const totalChars = bulletsList.join(' ').length;
-      const effFontPt = isCover
-        ? 16
-        : totalChars > 650 || bulletsList.length > 7
-          ? Math.max(11, bodySize - 5)
-          : totalChars > 400 || bulletsList.length > 5
-            ? Math.max(13, bodySize - 3)
-            : bodySize;
+      const effFontPt =
+        slideData.adjusted_body_font_pt ||
+        (isCover
+          ? 16
+          : totalChars > 650 || bulletsList.length > 7
+            ? Math.max(11, bodySize - 5)
+            : totalChars > 400 || bulletsList.length > 5
+              ? Math.max(13, bodySize - 3)
+              : bodySize);
+      const effSpacePt = slideData.adjusted_para_space_pt ?? (isCover ? 6 : 8);
 
       const bodyParasXml = bulletsList
         .map((line) =>
@@ -4280,7 +5028,7 @@ export async function buildPptxFromUploadedTemplate(params: {
             colorHex: bodyShape ? pickShapeTextColorHex($s, bodyShape, '0F172A') : '0F172A',
             bold: isCover,
             align: isCover ? 'ctr' : 'r',
-            spaceAfterPts: isCover ? 6 : 8,
+            spaceAfterPts: effSpacePt,
           })
         )
         .join('');
@@ -4288,9 +5036,9 @@ export async function buildPptxFromUploadedTemplate(params: {
       if (bodyShape) {
         const $bTx = bodyShape.find('p\\:txBody, txBody').first();
         if ($bTx.length) {
-          $bTx.html(`<a:bodyPr wrap="square" rtlCol="1" anchor="t"/><a:lstStyle/>${bodyParasXml}`);
+          $bTx.html(`<a:bodyPr wrap="square" rtlCol="1" anchor="t"><a:normAutofit/></a:bodyPr><a:lstStyle/>${bodyParasXml}`);
         } else {
-          bodyShape.append(`<p:txBody><a:bodyPr wrap="square" rtlCol="1" anchor="t"/><a:lstStyle/>${bodyParasXml}</p:txBody>`);
+          bodyShape.append(`<p:txBody><a:bodyPr wrap="square" rtlCol="1" anchor="t"><a:normAutofit/></a:bodyPr><a:lstStyle/>${bodyParasXml}</p:txBody>`);
         }
         // Expand body height safely if template sample box was tiny
         const $bOff = bodyShape.find('> p\\:spPr a\\:off, > spPr a\\:off').first();
@@ -4393,15 +5141,31 @@ export async function buildPptxFromUploadedTemplate(params: {
 
   // Sync [Content_Types].xml
   const $ct = cheerio.load(ctXml, { xml: true });
+  const existingOverrides = new Set<string>();
   $ct('Override').each((_ri, el) => {
     const pn = ($ct(el).attr('PartName') || '').toLowerCase();
     if (/^\/ppt\/slides\/slide\d+\.xml$/.test(pn) || /^\/ppt\/notesslides\//.test(pn)) {
       $ct(el).remove();
+    } else if (pn) {
+      existingOverrides.add(pn);
     }
   });
   for (let i = 0; i < targetSlides.length; i++) {
     $ct('Types').append(
       `<Override PartName="/ppt/slides/slide${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/>`
+    );
+  }
+  for (const chartPartName of addedChartPartNames) {
+    if (!existingOverrides.has(chartPartName.toLowerCase())) {
+      $ct('Types').append(
+        `<Override PartName="${chartPartName}" ContentType="application/vnd.openxmlformats-officedocument.drawingml.chart+xml"/>`
+      );
+      existingOverrides.add(chartPartName.toLowerCase());
+    }
+  }
+  if (addedChartPartNames.length > 0 && $ct('Default[Extension="xlsx"]').length === 0) {
+    $ct('Types').append(
+      '<Default Extension="xlsx" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"/>'
     );
   }
   for (const ext of addedImageExtensions) {
@@ -4617,7 +5381,9 @@ export async function buildSlidePdfFile(params: {
 
     // Draw Slide Title
     const rawTitle = isCover ? cover.title || sl.title || meta?.name || 'عرض تقديمي' : sl.title || `شريحة ${i + 1}`;
-    const tFontSize = isCover ? (rawTitle.length > 42 ? 40 : 48) : rawTitle.length > 52 ? 28 : 34;
+    const tFontSize = sl.adjusted_title_font_pt
+      ? Math.round(sl.adjusted_title_font_pt * 1.45)
+      : (isCover ? (rawTitle.length > 42 ? 40 : 48) : rawTitle.length > 52 ? 28 : 34);
     ctx.direction = 'rtl';
     ctx.font = `bold ${tFontSize}px "Noto Kufi Arabic Bold", "Noto Sans Arabic Bold", "DejaVu Sans Bold"`;
     ctx.fillStyle = titleColor;
@@ -4631,14 +5397,50 @@ export async function buildSlidePdfFile(params: {
       ctx.fillText(ln, tX, tStartY + li * tLineH);
     });
 
-    // Draw Body Content (Bullets or Table)
+    // Draw Body Content (Chart, Table, or Bullets)
     const hasTable = Array.isArray(sl.table_data) && sl.table_data.length > 0;
+    const hasChart =
+      sl.slide_type === 'chart' &&
+      Array.isArray(sl.chart_labels) &&
+      sl.chart_labels.length > 0 &&
+      ((Array.isArray(sl.chart_series) && sl.chart_series.length > 0) ||
+        (Array.isArray(sl.chart_values) && sl.chart_values.length > 0));
     const bX = bodyBox.x * cw;
     const bY = bodyBox.y * ch;
     const bW = Math.max(240, bodyBox.w * cw);
     const bH = Math.max(160, bodyBox.h * ch);
 
-    if (hasTable && sl.table_data) {
+    if (hasChart && sl.chart_labels) {
+      const labels = sl.chart_labels.slice(0, 10);
+      const vals = (sl.chart_series?.[0]?.values || sl.chart_values || []).slice(0, labels.length);
+      const maxVal = Math.max(1, ...vals.map((v) => Math.abs(Number(v) || 0)));
+      const plotX = bX + 60;
+      const plotY = bY + 40;
+      const plotW = Math.max(200, bW - 120);
+      const plotH = Math.max(140, bH - 110);
+      ctx.fillStyle = '#F8FAFC';
+      ctx.fillRect(bX, bY, bW, bH);
+      ctx.strokeStyle = '#E2E8F0';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(bX, bY, bW, bH);
+      const palette = [c.primary || '#1E3A8A', c.accent || '#F59E0B', c.secondary || '#0F766E', '#0EA5E9', '#10B981', '#8B5CF6'];
+      const slotW = plotW / Math.max(1, labels.length);
+      const barW = Math.min(72, slotW * 0.56);
+      labels.forEach((lbl, li) => {
+        const v = Number(vals[li]) || 0;
+        const barH = Math.max(6, (Math.abs(v) / maxVal) * (plotH - 30));
+        const bx = plotX + li * slotW + (slotW - barW) / 2;
+        const by = plotY + plotH - barH;
+        ctx.fillStyle = palette[li % palette.length];
+        ctx.fillRect(bx, by, barW, barH);
+        ctx.font = 'bold 16px "Noto Kufi Arabic Bold", "DejaVu Sans Bold"';
+        ctx.fillStyle = '#0F172A';
+        ctx.textAlign = 'center';
+        ctx.fillText(String(v), bx + barW / 2, by - 8);
+        ctx.font = '15px "Noto Kufi Arabic", "DejaVu Sans"';
+        ctx.fillText(String(lbl).slice(0, 16), bx + barW / 2, plotY + plotH + 26, slotW - 6);
+      });
+    } else if (hasTable && sl.table_data) {
       const rows = sl.table_data.slice(0, 12);
       const colCnt = Math.max(1, ...rows.map((r) => r.length));
       const rowH = Math.min(62, Math.max(34, Math.floor(bH / Math.max(1, rows.length))));
@@ -4682,7 +5484,9 @@ export async function buildSlidePdfFile(params: {
       }
 
       const totalChars = bodyLines.join(' ').length;
-      const bFontSize = isCover ? 26 : totalChars > 600 || bodyLines.length > 7 ? 20 : totalChars > 350 || bodyLines.length > 5 ? 23 : 26;
+      const bFontSize = sl.adjusted_body_font_pt
+        ? Math.max(17, Math.round(sl.adjusted_body_font_pt * 1.35))
+        : (isCover ? 26 : totalChars > 600 || bodyLines.length > 7 ? 20 : totalChars > 350 || bodyLines.length > 5 ? 23 : 26);
       ctx.font = `${isCover ? 'bold ' : ''}${bFontSize}px "Noto Kufi Arabic Bold", "Noto Kufi Arabic", "DejaVu Sans"`;
       ctx.fillStyle = bodyColor;
       ctx.direction = 'rtl';
