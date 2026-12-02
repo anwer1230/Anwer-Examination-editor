@@ -62,7 +62,8 @@ const PRESENTATION_STUDIO_TOOL: EduToolConfig = {
   subLinks: [
     { label: 'قوالب كانفا والمعاينة الحية', path: '/presentation_studio?tab=canva' },
     { label: 'تحليل وتحديث PPTX', path: '/presentation_studio?tab=analyze' },
-    { label: 'محول Word و Excel', path: '/presentation_studio?tab=docs' },
+    { label: 'تحويل PDF إلى Word (جداول)', path: '/presentation_studio?tab=pdf_word' },
+    { label: 'محول HTML والأكواد', path: '/presentation_studio?tab=docs' },
     { label: 'محول HTML إلى فيديو MP4', path: '/presentation_studio?tab=video' },
   ],
 };
@@ -665,7 +666,7 @@ export default function App() {
               <span>فتح استوديو العروض والمستندات الاحترافي</span>
             </button>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
               <button
                 type="button"
                 onClick={() => openTool(PRESENTATION_STUDIO_TOOL, '/presentation_studio?tab=canva')}
@@ -684,11 +685,19 @@ export default function App() {
               </button>
               <button
                 type="button"
+                onClick={() => openTool(PRESENTATION_STUDIO_TOOL, '/presentation_studio?tab=pdf_word')}
+                className="bg-white border border-rose-200 hover:border-rose-400 text-rose-700 rounded-xl px-4 py-3 text-xs font-extrabold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <FileDown className="w-4 h-4 shrink-0" />
+                <span>تحويل PDF إلى Word (جداول)</span>
+              </button>
+              <button
+                type="button"
                 onClick={() => openTool(PRESENTATION_STUDIO_TOOL, '/presentation_studio?tab=docs')}
                 className="bg-white border border-emerald-200 hover:border-emerald-400 text-emerald-700 rounded-xl px-4 py-3 text-xs font-extrabold flex items-center justify-center gap-2 transition-colors cursor-pointer"
               >
                 <FileSpreadsheet className="w-4 h-4 shrink-0" />
-                <span>محول Word و Excel</span>
+                <span>محول HTML و Word/Excel</span>
               </button>
               <button
                 type="button"
@@ -865,9 +874,10 @@ export default function App() {
                   <div className="hidden xl:flex items-center gap-1.5 ml-2">
                     {[
                       { label: 'إنشاء وتصدير', path: '/presentation_studio?tab=text' },
+                      { label: 'تحويل PDF إلى Word', path: '/presentation_studio?tab=pdf_word' },
                       { label: 'قوالب كانفا', path: '/presentation_studio?tab=canva' },
                       { label: 'تحليل وتحديث PPTX', path: '/presentation_studio?tab=analyze' },
-                      { label: 'تحويل PDF و HTML', path: '/presentation_studio?tab=docs' },
+                      { label: 'محول HTML والأكواد', path: '/presentation_studio?tab=docs' },
                       { label: 'HTML إلى فيديو', path: '/presentation_studio?tab=video' },
                     ].map((tabItem) => (
                       <button
@@ -912,9 +922,10 @@ export default function App() {
               <div className="xl:hidden px-4 py-2 border-t border-white/15 flex flex-wrap items-center gap-1.5">
                 {[
                   { label: 'إنشاء وتصدير', path: '/presentation_studio?tab=text' },
+                  { label: 'تحويل PDF إلى Word', path: '/presentation_studio?tab=pdf_word' },
                   { label: 'قوالب كانفا', path: '/presentation_studio?tab=canva' },
                   { label: 'تحليل وتحديث PPTX', path: '/presentation_studio?tab=analyze' },
-                  { label: 'تحويل PDF و HTML', path: '/presentation_studio?tab=docs' },
+                  { label: 'محول HTML والأكواد', path: '/presentation_studio?tab=docs' },
                   { label: 'HTML إلى فيديو', path: '/presentation_studio?tab=video' },
                 ].map((tabItem) => (
                   <button

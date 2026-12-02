@@ -1495,6 +1495,8 @@ async function startServer() {
       const incCharts = Boolean(body.inc_charts);
       const chartType = String(body.chart_type || 'auto');
       const overflowEnabled = body.overflow_detection !== false;
+      const preStructuredSlides = Array.isArray(body.slides) ? (body.slides as SlideItem[]) : undefined;
+      const fastMode = body.fast_mode === true || body.fast_mode === 'true' || Boolean(preStructuredSlides && preStructuredSlides.length >= 2);
       const { slides: generatedSlides, provider } = await generateSlidesStructure({
         text,
         numSlides,
@@ -1502,6 +1504,8 @@ async function startServer() {
         titleOverride: title,
         incCharts,
         chartType,
+        fastMode,
+        preStructuredSlides,
       });
 
       const slidesBeforeGuard: SlideItem[] = [...generatedSlides];
@@ -1632,6 +1636,155 @@ async function startServer() {
         theme_applied: built.themeName,
         charts_generated_count: chartsGeneratedCount,
         overflow_report: overflowRes.report,
+        pipeline_metrics: metrics,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // مسار موحد فائق السرعة: رفع PDF وتحويله مباشرة إلى PowerPoint في طلب واحد
+  app.post('/api/pptx/pdf_to_pptx', upload.single('file'), async (req, res) => {
+    const file = req.file;
+    if (!file) {
+      res.status(400).json({ error: 'يرجى اختيار ملف PDF أولاً' });
+      return;
+    }
+    const t0 = Date.now();
+    try {
+      const body = req.body || {};
+      const extracted = await extractFileContent(file.buffer, file.originalname || 'document.pdf');
+      const rawText = (extracted.full_text || '').trim();
+      if (!rawText && extracted.slides.length === 0) {
+        res.status(400).json({ error: 'تعذر استخراج نصوص مقروءة من ملف PDF المرفق' });
+        return;
+      }
+
+      const defaultTitle = (file.originalname || 'عرض_PDF').replace(/\.pdf$/i, '').trim();
+      const title = String(body.title || defaultTitle).trim() || defaultTitle;
+      const numSlides = Number(body.num_slides) || Math.min(20, Math.max(5, extracted.slides.length || Math.ceil((extracted.word_count || 300) / 110)));
+      const ptype = String(body.ptype || 'educational');
+      const smartDraw = body.smart_draw === 'true' || body.smart_draw === true || body.inc_charts === 'true' || body.inc_charts === true;
+      const incTables = body.inc_tables !== 'false' && body.inc_tables !== false;
+      const chartType = String(body.chart_type || 'auto');
+      const themeColor = String(body.canva_template_id || body.theme_color || 'blue');
+      const fontName = String(body.font_name || '').trim();
+      const bodyFontSize = Number(body.body_font_size || 22) || 22;
+
+      const { slides: generatedSlides, provider } = await generateSlidesStructure({
+        text: rawText || title,
+        numSlides,
+        ptype,
+        titleOverride: title,
+        incCharts: smartDraw,
+        chartType,
+        fastMode: true,
+        preStructuredSlides: extracted.slides.length >= 2 ? extracted.slides : undefined,
+      });
+
+      const slidesBeforeGuard: SlideItem[] = [...generatedSlides];
+      if (incTables && extracted.tables.length > 0) {
+        extracted.tables.slice(0, 3).forEach((tbl, idx) => {
+          slidesBeforeGuard.push({
+            title: `جدول مستخرج من الملف ${idx + 1}`,
+            bullets: [],
+            slide_type: 'table',
+            table_data: tbl,
+          });
+        });
+      }
+
+      let canvaTemplateData: StudioCanvaTemplate | undefined;
+      if (typeof body.canva_template_data === 'string' && body.canva_template_data.trim()) {
+        try {
+          canvaTemplateData = JSON.parse(body.canva_template_data) as StudioCanvaTemplate;
+        } catch {
+          canvaTemplateData = undefined;
+        }
+      } else if (body.canva_template_data && typeof body.canva_template_data === 'object') {
+        canvaTemplateData = body.canva_template_data as StudioCanvaTemplate;
+      }
+
+      const customTemplates = getAllStudioCanvaTemplates(canvaTemplateData);
+      const uploadedTemplateId = String(body.uploaded_template_id || '').trim();
+      const uploadedTplEntry = uploadedTemplateId ? getUploadedPptxTemplate(uploadedTemplateId) : null;
+      const hasUploadedTpl = Boolean(uploadedTemplateId && uploadedTplEntry);
+
+      const tplMeta = uploadedTplEntry?.meta;
+      const tplRecSlide =
+        tplMeta && tplMeta.slides_summary[tplMeta.recommended_content_slide_index]
+          ? tplMeta.slides_summary[tplMeta.recommended_content_slide_index]
+          : null;
+      const tplWIn = tplMeta?.width_in || 10;
+      const tplHIn = tplMeta?.height_in || 5.625;
+
+      const overflowRes = runSlideOverflowGuard(slidesBeforeGuard, {
+        enabled: body.overflow_detection !== 'false' && body.overflow_detection !== false,
+        bodyFontSize,
+        titleBoxW: tplRecSlide?.title_box ? tplRecSlide.title_box.w * tplWIn : 8.3,
+        titleBoxH: tplRecSlide?.title_box ? tplRecSlide.title_box.h * tplHIn : 0.72,
+        bodyBoxW: tplRecSlide?.body_box ? tplRecSlide.body_box.w * tplWIn : 8.55,
+        bodyBoxH: tplRecSlide?.body_box ? tplRecSlide.body_box.h * tplHIn : 3.55,
+      });
+      const slides = overflowRes.slides;
+      const chartsGeneratedCount = slides.filter(
+        (sl) =>
+          sl.slide_type === 'chart' &&
+          Array.isArray(sl.chart_labels) &&
+          sl.chart_labels.length > 0 &&
+          ((Array.isArray(sl.chart_series) && sl.chart_series.length > 0) ||
+            (Array.isArray(sl.chart_values) && sl.chart_values.length > 0))
+      ).length;
+
+      const built = hasUploadedTpl
+        ? await buildPptxFromUploadedTemplate({
+            templateId: uploadedTemplateId,
+            outputDir: STUDIO_OUTPUTS_DIR,
+            slides,
+            fontName,
+            bodyFontSize,
+            filenamePrefix: title,
+            clearTemplateContent: body.clear_template_content !== 'false' && body.clear_template_content !== false,
+            contentSlideIndex:
+              body.template_content_slide_idx !== undefined ? Number(body.template_content_slide_idx) : -1,
+          })
+        : await buildPptxFile({
+            outputDir: STUDIO_OUTPUTS_DIR,
+            slides,
+            themeColor,
+            customTemplates,
+            fontName,
+            bodyFontSize,
+            filenamePrefix: title,
+          });
+
+      const elapsed = Math.max(25, Date.now() - t0);
+      const metrics = buildPipelineMetrics({
+        operation: `تحويل PDF مباشرة إلى PowerPoint (${slides.length} شريحة)`,
+        stages: [
+          { key: 'extract', stage: '1. قراءة PDF السريعة', shortName: 'PDF', duration_ms: Math.round(elapsed * 0.45) },
+          { key: 'ai', stage: '2. هيكلة الشرائح والجداول', shortName: 'الهيكلة', duration_ms: Math.round(elapsed * 0.15) },
+          { key: 'charts', stage: '3. فحص Overflow والرسوم', shortName: 'الفحص', duration_ms: 12 },
+          { key: 'render', stage: '4. تصدير ملف PPTX', shortName: 'PPTX', duration_ms: Math.round(elapsed * 0.4) },
+        ],
+        wordCount: extracted.word_count,
+        itemsCount: slides.length,
+        provider,
+      });
+
+      res.json({
+        success: true,
+        filename: built.filename,
+        download_url: `/api/pptx/download/${encodeURIComponent(built.filename)}`,
+        slides,
+        num_slides: slides.length,
+        theme_applied: built.themeName,
+        charts_generated_count: chartsGeneratedCount,
+        overflow_report: overflowRes.report,
+        word_count: extracted.word_count,
+        tables_count: extracted.tables.length,
+        full_text: rawText,
         pipeline_metrics: metrics,
       });
     } catch (err) {
@@ -1816,6 +1969,7 @@ async function startServer() {
           numSlides: Number(body.num_slides) || 7,
           ptype: String(body.ptype || 'educational'),
           titleOverride: title || undefined,
+          fastMode: body.fast_mode === true || body.fast_mode === 'true',
         });
         slides = gen.slides;
       }
@@ -2401,37 +2555,92 @@ async function startServer() {
     const t0 = Date.now();
     try {
       const extracted = await extractFileContent(file.buffer, file.originalname || 'document.pdf');
-      const paras = (extracted.full_text || 'محتوى مستخرج من ملف PDF').split(/\n+/).map((p) => p.trim()).filter(Boolean);
+      const rawText = (extracted.full_text || '').trim();
+      const paras = (rawText || 'محتوى مستخرج من ملف PDF').split(/\n+/).map((p) => p.trim()).filter(Boolean);
       const title = (file.originalname || 'مستند').replace(/\.pdf$/i, '');
+      const smartDraw = req.body?.smart_draw !== 'false' && req.body?.smart_draw !== false;
+
+      const sections: Array<{ heading: string; paragraphs: string[]; bullets: string[]; table?: string[][] }> = [];
+      if (extracted.slides.length > 0) {
+        for (const sl of extracted.slides) {
+          const bullets = Array.isArray(sl.bullets) ? sl.bullets.map((b) => String(b || '').trim()).filter(Boolean) : [];
+          if (!sl.title && bullets.length === 0) continue;
+          sections.push({
+            heading: sl.title || title,
+            paragraphs: bullets,
+            bullets: [],
+          });
+        }
+      } else if (paras.length > 0) {
+        sections.push({
+          heading: title,
+          paragraphs: paras,
+          bullets: [],
+        });
+      }
+
+      if (extracted.tables.length > 0) {
+        extracted.tables.slice(0, 12).forEach((tbl, idx) => {
+          sections.push({
+            heading: `جدول مستخرج (${idx + 1})`,
+            paragraphs: [],
+            bullets: [],
+            table: tbl,
+          });
+        });
+      } else if (smartDraw && rawText) {
+        const autoCharts = extractEditableChartsFromText(rawText, 'auto', title);
+        autoCharts.slice(0, 2).forEach((ch, idx) => {
+          if (Array.isArray(ch.chart_labels) && ch.chart_labels.length >= 2) {
+            const firstSeries = Array.isArray(ch.chart_series) && ch.chart_series[0]?.values
+              ? ch.chart_series[0].values
+              : (ch.chart_values || []);
+            const rows: string[][] = [
+              ['البند / التصنيف', ch.chart_title || 'القيمة'],
+              ...ch.chart_labels.map((lbl, li) => [String(lbl), String(firstSeries[li] ?? '')]),
+            ];
+            sections.push({
+              heading: ch.title || `ملخص البيانات الرقمية ${idx + 1}`,
+              paragraphs: [],
+              bullets: [],
+              table: rows,
+            });
+          }
+        });
+      }
+
       const built = await buildDocxFile({
         outputDir: STUDIO_OUTPUTS_DIR,
         filenamePrefix: title,
         title,
-        paragraphs: paras,
-        fontFamily: String(req.body?.font_family || 'Cairo').trim() || 'Cairo',
+        sections: sections.length > 0 ? sections : undefined,
+        paragraphs: sections.length === 0 ? paras : undefined,
+        fontFamily: String(req.body?.font_family || 'Times New Roman').trim() || 'Times New Roman',
         fontSizePt: Number(req.body?.font_size || 12) || 12,
         marginInches: Number(req.body?.margin || 1.0) || 1.0,
         rtl: true,
       });
-      const elapsed = Math.max(30, Date.now() - t0);
-      const pagesEst = Math.max(1, Math.ceil(paras.length / 22));
+      const elapsed = Math.max(25, Date.now() - t0);
+      const pagesEst = Math.max(extracted.slides.length || 1, Math.ceil(paras.length / 22));
       const metrics = buildPipelineMetrics({
         operation: `تحويل PDF إلى Word (.docx)`,
         stages: [
-          { key: 'extract', stage: '1. استخراج نصوص PDF', shortName: 'PDF', duration_ms: Math.round(elapsed * 0.45) },
-          { key: 'ai', stage: '2. معالجة الفقرات العربية', shortName: 'المعالجة', duration_ms: 16 },
-          { key: 'charts', stage: '3. ضبط الهوامش والخطوط', shortName: 'التنسيق', duration_ms: 14 },
-          { key: 'render', stage: '4. تصدير ملف DOCX', shortName: 'DOCX', duration_ms: Math.round(elapsed * 0.45) },
+          { key: 'extract', stage: '1. استخراج نصوص وجداول PDF', shortName: 'PDF', duration_ms: Math.round(elapsed * 0.5) },
+          { key: 'ai', stage: '2. هيكلة الفقرات العربية والجداول', shortName: 'الهيكلة', duration_ms: Math.round(elapsed * 0.15) },
+          { key: 'charts', stage: '3. ضبط الهوامش والخطوط', shortName: 'التنسيق', duration_ms: 12 },
+          { key: 'render', stage: '4. تصدير ملف DOCX', shortName: 'DOCX', duration_ms: Math.round(elapsed * 0.35) },
         ],
         wordCount: extracted.word_count,
         itemsCount: pagesEst,
-        provider: 'محرك PDF إلى Word',
+        provider: 'محرك PDF إلى Word الفوري',
       });
       res.json({
         success: true,
         filename: built.filename,
         download_url: `/api/studio/download/${encodeURIComponent(built.filename)}`,
         pages: pagesEst,
+        tables_count: extracted.tables.length,
+        word_count: extracted.word_count,
         pipeline_metrics: metrics,
       });
     } catch (err) {

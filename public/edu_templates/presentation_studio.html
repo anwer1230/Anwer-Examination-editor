@@ -96,8 +96,13 @@
                 </button>
               </li>
               <li class="nav-item" role="presentation">
+                <button class="nav-link fw-bold small" id="pptxTabPdfWordBtn" data-bs-toggle="tab" data-bs-target="#pptxTabPdfWord" type="button" role="tab">
+                  <i class="fas fa-file-pdf text-danger me-1"></i>تحويل PDF إلى Word (جداول)
+                </button>
+              </li>
+              <li class="nav-item" role="presentation">
                 <button class="nav-link fw-bold small" id="pptxTabDocsBtn" data-bs-toggle="tab" data-bs-target="#pptxTabDocs" type="button" role="tab">
-                  <i class="fas fa-file-export me-1"></i>تحويل PDF و HTML (Word / Excel / PPTX)
+                  <i class="fas fa-file-export me-1"></i>تحويل HTML والأكواد (Word / Excel / PPTX)
                 </button>
               </li>
               <li class="nav-item" role="presentation">
@@ -651,14 +656,14 @@
                 </div>
               </div>
 
-              <!-- ===== التاب 2: محوّل PDF و HTML الموحد (Word / Excel / PPTX + Gemini AI + Chart.js) ===== -->
-              <div class="tab-pane fade" id="pptxTabDocs" role="tabpanel">
-                <!-- القسم أ: تحويل PDF إلى Word أو PowerPoint -->
-                <div class="card border-danger border-opacity-25 bg-light mb-3">
+              <!-- ===== التاب المستقل: تحويل PDF إلى Word / جداول (PyMuPDF + pdfplumber) ===== -->
+              <div class="tab-pane fade" id="pptxTabPdfWord" role="tabpanel">
+                <div class="card border-danger border-opacity-25 bg-light mb-3 shadow-sm">
                   <div class="card-body py-3">
                     <h6 class="fw-bold text-danger mb-2">
-                      <i class="fas fa-file-pdf me-2"></i>تحويل ملفات PDF مع الحفاظ على الصور والجداول (PyMuPDF + pdfplumber)
+                      <i class="fas fa-file-pdf me-2"></i>تحويل PDF إلى Word / جداول (PyMuPDF + pdfplumber)
                     </h6>
+                    <p class="small text-muted mb-3">استخراج سريع للنصوص والجداول من ملفات PDF مع الحفاظ على الاتجاه العربي RTL وإمكانية التصدير المباشر إلى Word (.docx) أو PowerPoint (.pptx).</p>
                     <div class="row g-2 align-items-end">
                       <div class="col-md-4">
                         <label class="form-label fw-bold small mb-1">اختر ملف PDF:</label>
@@ -667,7 +672,7 @@
                       <div class="col-6 col-md-2">
                         <label class="form-label fw-bold small mb-1">الخط:</label>
                         <select id="studioPdfFont" class="form-select form-select-sm">
-                          <option value="Times New Roman">Times New Roman</option>
+                          <option value="Times New Roman" selected>Times New Roman</option>
                           <option value="Cairo">Cairo</option>
                           <option value="Arial">Arial</option>
                           <option value="Calibri">Calibri</option>
@@ -699,7 +704,10 @@
                     </div>
                   </div>
                 </div>
+              </div>
 
+              <!-- ===== التاب 2: محوّل HTML الموحد (Word / Excel / PPTX + Gemini AI + Chart.js) ===== -->
+              <div class="tab-pane fade" id="pptxTabDocs" role="tabpanel">
                 <!-- القسم ب: استوديو HTML المتكامل (معاينة حية + Gemini AI + Chart.js -> Word / Excel / PPTX) -->
                 <div class="card border-primary border-opacity-25 shadow-sm">
                   <div class="card-body py-3">
@@ -1374,6 +1382,8 @@
       let _pptxSelectedTheme = 'blue';
       let _pptxSelectedThemeLabel = 'أزرق احترافي';
       let _pptxExtractedTables = [];
+      let _pptxExtractedFromFileSlides = [];
+      let _pptxExtractedSourceText = '';
       let _pptxChatHistory = [];
       let _pptxCurrentSlides = [];
       let _pptxLastFilename = '';
@@ -1457,6 +1467,9 @@
       function openPresentationStudio(tabKey) {
         const tabMap = {
           text: 'pptxTabTextBtn',
+          pdf_word: 'pptxTabPdfWordBtn',
+          pdf: 'pptxTabPdfWordBtn',
+          pdf_to_word: 'pptxTabPdfWordBtn',
           docs: 'pptxTabDocsBtn',
           html: 'pptxTabDocsBtn',
           video: 'pptxTabVideoBtn',
@@ -1691,7 +1704,9 @@
           if (resultEl) resultEl.innerHTML = '<span class="text-danger">يرجى اختيار ملف أولاً</span>';
           return false;
         }
-        if (resultEl) resultEl.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>جاري استخراج محتوى الملف...';
+        if (resultEl) resultEl.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>جاري استخراج محتوى الملف بسرعة...';
+        _pptxExtractedFromFileSlides = [];
+        _pptxExtractedSourceText = '';
         try {
           const fd = new FormData();
           fd.append('file', fileInput.files[0]);
@@ -1699,12 +1714,15 @@
           const d = await res.json();
           if (!res.ok || d.error) throw new Error(d.error || 'تعذر قراءة الملف');
           _pptxExtractedTables = d.tables || [];
-          if (Array.isArray(d.slides) && d.slides.length) {
-            _pptxCurrentSlides = d.slides;
+          _pptxExtractedFromFileSlides = Array.isArray(d.slides) ? d.slides : [];
+          _pptxExtractedSourceText = (d.full_text || '').trim();
+          if (_pptxExtractedFromFileSlides.length) {
+            _pptxCurrentSlides = _pptxExtractedFromFileSlides;
           }
           document.getElementById('pptxText').value = d.full_text || '';
           if (resultEl) {
-            resultEl.innerHTML = `<span class="text-success fw-bold"><i class="fas fa-check-circle me-1"></i>تم استخراج ${d.word_count || 0} كلمة و${_pptxExtractedTables.length} جدول بنجاح</span>`;
+            const slInfo = _pptxExtractedFromFileSlides.length ? ` · ${_pptxExtractedFromFileSlides.length} شريحة جاهزة` : '';
+            resultEl.innerHTML = `<span class="text-success fw-bold"><i class="fas fa-check-circle me-1"></i>تم استخراج ${d.word_count || 0} كلمة و${_pptxExtractedTables.length} جدول${slInfo} بنجاح</span>`;
           }
           return true;
         } catch(e) {
@@ -2183,6 +2201,8 @@
             body_font_size: parseInt(document.getElementById('pptxFontSize').value, 10) || 22,
             cover_data: coverData,
             extracted_tables: _pptxExtractedTables,
+            slides: (text === _pptxExtractedSourceText && _pptxExtractedFromFileSlides.length >= 2) ? _pptxExtractedFromFileSlides : undefined,
+            fast_mode: Boolean(text === _pptxExtractedSourceText && _pptxExtractedFromFileSlides.length >= 2),
             template_images: slideImgs,
           };
 
@@ -2310,37 +2330,53 @@
         }
         const btn = document.getElementById('studioPdfToPptxBtn');
         const orig = btn ? btn.innerHTML : '';
-        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>جاري الاستخراج والبناء...'; }
+        if (btn) { btn.disabled = true; btn.innerHTML = '<i class="fas fa-spinner fa-spin me-1"></i>جاري التحويل السريع...'; }
+        const prog = document.getElementById('pptxProgress');
+        const progTxt = document.getElementById('pptxProgressText');
+        if (prog) prog.style.display = 'block';
+        if (progTxt) progTxt.innerHTML = '<i class="fas fa-bolt fa-spin me-1"></i>جاري استخراج PDF وبناء العرض التقديمي مباشرة في خطوة واحدة...';
+
+        const useUploadedTpl = Boolean(_uploadedPptxTemplate.active && _uploadedPptxTemplate.meta && _uploadedPptxTemplate.meta.template_id);
+        const selectedTpl = _pptxCanvaTemplates.find(x => x.id === _pptxSelectedTheme)
+          || _pptxCanvaTemplates.find(x => x.id === _pptxPreviewCanvaId)
+          || null;
+        const slimTpl = studioSlimCanvaTpl(selectedTpl);
+
         try {
           const fd = new FormData();
           fd.append('file', fileIn.files[0]);
-          const exRes = await fetch('/api/pptx/extract_file', { method: 'POST', body: fd });
-          const exData = await exRes.json();
-          if (!exRes.ok || exData.error) throw new Error(exData.error || 'تعذر قراءة PDF');
-          _pptxExtractedTables = exData.tables || [];
-          document.getElementById('pptxText').value = exData.full_text || '';
-          const genRes = await fetch('/api/pptx/generate', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              text: exData.full_text || '',
-              title: (fileIn.files[0].name || 'PDF').replace(/\.pdf$/i, ''),
-              num_slides: Math.min(14, Math.max(6, Math.ceil((exData.word_count || 300) / 110))),
-              ptype: 'educational',
-              inc_tables: _pptxExtractedTables.length > 0,
-              inc_charts: document.getElementById('studioPdfSmartDraw').checked,
-              theme_color: _pptxSelectedTheme,
-              canva_template_id: _pptxSelectedTheme.startsWith('canva_') ? _pptxSelectedTheme : undefined,
-              font_name: document.getElementById('pptxFontName').value,
-              body_font_size: parseInt(document.getElementById('pptxFontSize').value, 10) || 22,
-              extracted_tables: _pptxExtractedTables
-            })
-          });
-          const genData = await genRes.json();
-          if (!genRes.ok || genData.error) throw new Error(genData.error || 'فشل بناء PPTX');
-          pptxRenderResultAndSlides(genData, _pptxSelectedThemeLabel);
+          fd.append('title', (fileIn.files[0].name || 'PDF').replace(/\.pdf$/i, ''));
+          fd.append('ptype', document.getElementById('pptxPtype')?.value || 'educational');
+          fd.append('smart_draw', document.getElementById('studioPdfSmartDraw')?.checked ? 'true' : 'false');
+          fd.append('inc_tables', 'true');
+          fd.append('theme_color', useUploadedTpl ? _uploadedPptxTemplate.meta.template_id : _pptxSelectedTheme);
+          if (!useUploadedTpl && _pptxSelectedTheme.startsWith('canva_')) {
+            fd.append('canva_template_id', _pptxSelectedTheme);
+          }
+          if (!useUploadedTpl && slimTpl) {
+            fd.append('canva_template_data', JSON.stringify(slimTpl));
+          }
+          if (useUploadedTpl) {
+            fd.append('uploaded_template_id', _uploadedPptxTemplate.meta.template_id);
+            fd.append('clear_template_content', _uploadedPptxTemplate.clearContent ? 'true' : 'false');
+            fd.append('template_content_slide_idx', String(_uploadedPptxTemplate.contentSlideIndex));
+          }
+          fd.append('font_name', document.getElementById('pptxFontName')?.value || '');
+          fd.append('body_font_size', document.getElementById('pptxFontSize')?.value || '22');
+
+          const genData = await studioFetchJsonWithTimeout('/api/pptx/pdf_to_pptx', { method: 'POST', body: fd }, 25000);
+          if (genData.full_text) {
+            const txtEl = document.getElementById('pptxText');
+            if (txtEl) txtEl.value = genData.full_text;
+            _pptxExtractedSourceText = genData.full_text.trim();
+          }
+          if (Array.isArray(genData.slides)) {
+            _pptxExtractedFromFileSlides = genData.slides;
+          }
+          pptxRenderResultAndSlides(genData, useUploadedTpl ? _uploadedPptxTemplate.meta.name : ((slimTpl && slimTpl.name) || _pptxSelectedThemeLabel));
         } catch(e) {
-          pptxShowError(e.message);
+          if (prog) prog.style.display = 'none';
+          pptxShowError(e.message || 'فشل تحويل PDF إلى PowerPoint');
         } finally {
           if (btn) { btn.disabled = false; btn.innerHTML = orig; }
         }

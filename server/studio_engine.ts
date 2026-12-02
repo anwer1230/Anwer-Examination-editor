@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { createHash } from 'crypto';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
 import PptxGenJS from 'pptxgenjs';
@@ -21,7 +22,7 @@ import {
 import * as XLSX from 'xlsx';
 import JSZip from 'jszip';
 import * as cheerio from 'cheerio';
-import { extractText, getDocumentProxy } from 'unpdf';
+import { getDocumentProxy } from 'unpdf';
 import { createCanvas, GlobalFonts, loadImage } from '@napi-rs/canvas';
 import { PDFDocument } from 'pdf-lib';
 import { GoogleGenAI } from '@google/genai';
@@ -542,13 +543,36 @@ function stripHash(hex: string): string {
   return (hex || '#1E3A8A').replace('#', '').toUpperCase();
 }
 
+let _cachedGeminiKey = '';
+let _cachedGeminiClient: GoogleGenAI | null = null;
+
 export function getGeminiClient(): GoogleGenAI | null {
   const key = (process.env.GEMINI_API_KEY || '').trim();
   if (!key || key === 'MY_GEMINI_API_KEY') return null;
+  if (_cachedGeminiClient && _cachedGeminiKey === key) return _cachedGeminiClient;
   try {
-    return new GoogleGenAI({ apiKey: key });
+    _cachedGeminiClient = new GoogleGenAI({
+      apiKey: key,
+      httpOptions: { headers: { 'User-Agent': 'aistudio-build' }, timeout: 5500 },
+    });
+    _cachedGeminiKey = key;
+    return _cachedGeminiClient;
   } catch {
     return null;
+  }
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<T>((_resolve, reject) => {
+        timer = setTimeout(() => reject(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
 }
 
@@ -1147,6 +1171,8 @@ export async function generateSlidesStructure(params: {
   titleOverride?: string;
   incCharts?: boolean;
   chartType?: string;
+  fastMode?: boolean;
+  preStructuredSlides?: SlideItem[];
 }): Promise<{ slides: SlideItem[]; provider: string }> {
   const cleanText = params.text.trim();
   const targetCount = Math.max(3, Math.min(24, params.numSlides || 7));
@@ -1154,7 +1180,23 @@ export async function generateSlidesStructure(params: {
   const extractedCharts = params.incCharts
     ? extractEditableChartsFromText(cleanText, preferredChartType, params.titleOverride || '')
     : [];
-  const ai = getGeminiClient();
+
+  if (Array.isArray(params.preStructuredSlides) && params.preStructuredSlides.length >= 2) {
+    const pre: SlideItem[] = params.preStructuredSlides.slice(0, Math.max(targetCount, params.preStructuredSlides.length)).map((s, idx) => ({
+      ...s,
+      slide_type: idx === 0 ? 'title' : s.slide_type || 'content',
+    }));
+    if (params.titleOverride && pre[0]) {
+      pre[0] = { ...pre[0], title: params.titleOverride };
+    }
+    if (params.incCharts && !pre.some((sl) => sl.slide_type === 'chart') && extractedCharts.length > 0) {
+      const insertPos = Math.max(1, pre.length - 1);
+      pre.splice(insertPos, 0, ...extractedCharts);
+    }
+    return { slides: pre, provider: 'المهيكل الفوري السريع' };
+  }
+
+  const ai = params.fastMode ? null : getGeminiClient();
 
   if (ai && cleanText.length > 20) {
     try {
@@ -1168,11 +1210,14 @@ ${params.titleOverride ? `العنوان الرئيسي المطلوب: ${params
 [{"title": "عنوان الشريحة", "bullets": ["نقطة 1", "نقطة 2", "نقطة 3"]}]
 النص:
 ${cleanText.slice(0, 12000)}`;
-      const resp = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: prompt,
-        config: { responseMimeType: 'application/json' },
-      });
+      const resp = await withTimeout(
+        ai.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: prompt,
+          config: { responseMimeType: 'application/json' },
+        }),
+        3200
+      );
       const parsed = JSON.parse(resp.text || '[]');
       if (Array.isArray(parsed) && parsed.length > 0) {
         const slides: SlideItem[] = parsed.slice(0, targetCount).map((s: Record<string, unknown>, idx: number) => {
@@ -2186,6 +2231,11 @@ export async function buildPptxFile(params: {
   return { filename, filePath, themeName: resolved.name, layout };
 }
 
+const extractFileCache = new Map<
+  string,
+  { full_text: string; word_count: number; tables: string[][][]; slides: SlideItem[] }
+>();
+
 export async function extractFileContent(fileBuffer: Buffer, originalName: string): Promise<{
   full_text: string;
   word_count: number;
@@ -2193,13 +2243,102 @@ export async function extractFileContent(fileBuffer: Buffer, originalName: strin
   slides: SlideItem[];
 }> {
   const ext = path.extname(originalName || '').toLowerCase();
+  const sha = createHash('sha256').update(fileBuffer).digest('hex') + ':' + ext;
+  const cached = extractFileCache.get(sha);
+  if (cached) {
+    return {
+      full_text: cached.full_text,
+      word_count: cached.word_count,
+      tables: cached.tables.map((t) => t.map((r) => [...r])),
+      slides: cached.slides.map((s) => ({ ...s, bullets: [...(s.bullets || [])] })),
+    };
+  }
+
   let fullText = '';
   const tables: string[][][] = [];
   const slides: SlideItem[] = [];
 
   if (ext === '.pdf') {
-    const { text } = await extractText(new Uint8Array(fileBuffer), { mergePages: true });
-    fullText = (text || '').trim();
+    const doc = await getDocumentProxy(new Uint8Array(fileBuffer), { verbosity: 0 });
+    const maxPages = Math.min(80, Math.max(1, doc.numPages || 1));
+    const pageResults: Array<{ text: string; lines: string[]; tableRows: string[][] }> = new Array(maxPages);
+
+    const BATCH = 8;
+    for (let start = 1; start <= maxPages; start += BATCH) {
+      const end = Math.min(maxPages, start + BATCH - 1);
+      const batchIndices = Array.from({ length: end - start + 1 }, (_v, k) => start + k);
+      await Promise.all(
+        batchIndices.map(async (pNum) => {
+          const pg = await doc.getPage(pNum);
+          const tc = await pg.getTextContent();
+          const rowBuckets: Array<{ y: number; items: Array<{ x: number; str: string }> }> = [];
+          for (const raw of tc.items as any[]) {
+            const str = String(raw?.str || '').trim();
+            if (!str) continue;
+            const tr = Array.isArray(raw.transform) ? raw.transform : [12, 0, 0, 12, 0, 0];
+            const x = Number(tr[4] || 0);
+            const y = Number(tr[5] || 0);
+            let bucket = rowBuckets.find((b) => Math.abs(b.y - y) <= 4.5);
+            if (!bucket) {
+              bucket = { y, items: [] };
+              rowBuckets.push(bucket);
+            }
+            bucket.items.push({ x, str });
+          }
+          // PDF coordinates have larger y at top; sort descending y
+          rowBuckets.sort((a, b) => b.y - a.y);
+          const lines: string[] = [];
+          const tableRows: string[][] = [];
+          for (const b of rowBuckets) {
+            const hasArabic = b.items.some((it) => /[\u0600-\u06FF]/.test(it.str));
+            b.items.sort((a, c) => (hasArabic ? c.x - a.x : a.x - c.x));
+            const joined = b.items.map((it) => it.str).join(' ').replace(/\s+/g, ' ').trim();
+            if (joined) lines.push(joined);
+
+            // Group horizontally separated spans into columns for table detection
+            const sortedAsc = [...b.items].sort((a, c) => a.x - c.x);
+            const cols: string[] = [];
+            let curCol = '';
+            let lastX = -9999;
+            for (const it of sortedAsc) {
+              if (lastX > -9000 && it.x - lastX > 38) {
+                if (curCol.trim()) cols.push(curCol.trim());
+                curCol = it.str;
+              } else {
+                curCol = curCol ? `${curCol} ${it.str}` : it.str;
+              }
+              lastX = it.x + it.str.length * 4.5;
+            }
+            if (curCol.trim()) cols.push(curCol.trim());
+            if (cols.length >= 2 && cols.length <= 8) {
+              tableRows.push(hasArabic ? [...cols].reverse() : cols);
+            }
+          }
+          pageResults[pNum - 1] = { text: lines.join('\n'), lines, tableRows };
+        })
+      );
+    }
+
+    const pageTexts: string[] = [];
+    for (let i = 0; i < pageResults.length; i++) {
+      const pr = pageResults[i];
+      if (!pr) continue;
+      if (pr.text) pageTexts.push(pr.text);
+      if (pr.lines.length > 0) {
+        const cleanLines = pr.lines.filter((ln) => !/^[\d٠-٩]{1,3}$/.test(ln));
+        if (cleanLines.length > 0) {
+          slides.push({
+            title: cleanLines[0].slice(0, 85),
+            bullets: cleanLines.slice(1, 10).map((b) => b.slice(0, 220)),
+            slide_type: slides.length === 0 ? 'title' : 'content',
+          });
+        }
+      }
+      if (pr.tableRows.length >= 3 && tables.length < 6) {
+        tables.push(pr.tableRows.slice(0, 14));
+      }
+    }
+    fullText = pageTexts.join('\n\n').trim();
   } else if (ext === '.pptx') {
     const zip = await JSZip.loadAsync(fileBuffer);
     const slideFiles = Object.keys(zip.files)
@@ -2210,9 +2349,9 @@ export async function extractFileContent(fileBuffer: Buffer, originalName: strin
         return na - nb;
       });
 
-    for (const sPath of slideFiles) {
-      const xml = await zip.files[sPath].async('string');
-      const $ = cheerio.load(xml, { xmlMode: true });
+    const xmlList = await Promise.all(slideFiles.map((sPath) => zip.files[sPath].async('string')));
+    for (let i = 0; i < xmlList.length; i++) {
+      const $ = cheerio.load(xmlList[i], { xmlMode: true });
       const texts: string[] = [];
       $('a\\:p, p').each((_i, el) => {
         const line = $(el).text().replace(/\s+/g, ' ').trim();
@@ -2258,7 +2397,13 @@ export async function extractFileContent(fileBuffer: Buffer, originalName: strin
   }
 
   const words = fullText ? fullText.split(/\s+/).filter(Boolean).length : 0;
-  return { full_text: fullText, word_count: words, tables, slides };
+  const result = { full_text: fullText, word_count: words, tables, slides };
+  if (extractFileCache.size >= 24) {
+    const oldestKey = extractFileCache.keys().next().value;
+    if (oldestKey) extractFileCache.delete(oldestKey);
+  }
+  extractFileCache.set(sha, result);
+  return result;
 }
 
 export interface ParsedHtmlBlock {
@@ -3361,10 +3506,13 @@ export async function generateStudioAudioPreview(params: {
   const ai = getGeminiClient();
   if (ai && !params.voiceScript.trim()) {
     try {
-      const resp = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: `اكتب تعليقاً صوتياً عربياً موجزاً وجذاباً لمدة ${dur} ثانية استناداً إلى هذا النص والملاحظات:\nالمحتوى: ${extractedText}\nالملاحظات: ${params.notes}\nأعد نص التعليق الصوتي فقط بدون شرح.`,
-      });
+      const resp = await withTimeout(
+        ai.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: `اكتب تعليقاً صوتياً عربياً موجزاً وجذاباً لمدة ${dur} ثانية استناداً إلى هذا النص والملاحظات:\nالمحتوى: ${extractedText}\nالملاحظات: ${params.notes}\nأعد نص التعليق الصوتي فقط بدون شرح.`,
+        }),
+        3000
+      );
       if (resp.text && resp.text.trim()) {
         script = resp.text.trim().slice(0, 400);
       }
@@ -3423,10 +3571,13 @@ export async function aiGenerateVideoHtml(params: {
 
   if (ai) {
     try {
-      const resp = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: `صمم صفحة HTML5 كاملة مستقلة مع CSS @keyframes متحركة (100vw x 100vh، RTL عربي) مناسبة للتحويل إلى فيديو بأبعاد ${params.width}x${params.height} ومدته ${params.duration} ثانية.\nالفكرة: ${params.prompt}\nالملاحظات: ${params.notes}\nأعد كود HTML الكامل فقط يبدأ بـ <!DOCTYPE html>.`,
-      });
+      const resp = await withTimeout(
+        ai.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: `صمم صفحة HTML5 كاملة مستقلة مع CSS @keyframes متحركة (100vw x 100vh، RTL عربي) مناسبة للتحويل إلى فيديو بأبعاد ${params.width}x${params.height} ومدته ${params.duration} ثانية.\nالفكرة: ${params.prompt}\nالملاحظات: ${params.notes}\nأعد كود HTML الكامل فقط يبدأ بـ <!DOCTYPE html>.`,
+        }),
+        6000
+      );
       const raw = (resp.text || '').replace(/^```html\s*/i, '').replace(/```$/i, '').trim();
       if (raw.includes('<html') && raw.includes('</html>')) {
         return { html: raw, model: 'Gemini Flash' };
@@ -3484,10 +3635,13 @@ export async function aiRefineVideoHtml(params: {
   const ai = getGeminiClient();
   if (ai && params.html.trim()) {
     try {
-      const resp = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: `عدّل كود HTML التالي لتنفيذ هذه الملاحظات الدقيقة مع الحفاظ على RTL والحركات البصرية (${params.width}x${params.height}، ${params.duration}s):\nالملاحظات: ${params.notes}\nأعد كود HTML الكامل فقط:\n${params.html.slice(0, 14000)}`,
-      });
+      const resp = await withTimeout(
+        ai.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: `عدّل كود HTML التالي لتنفيذ هذه الملاحظات الدقيقة مع الحفاظ على RTL والحركات البصرية (${params.width}x${params.height}، ${params.duration}s):\nالملاحظات: ${params.notes}\nأعد كود HTML الكامل فقط:\n${params.html.slice(0, 14000)}`,
+        }),
+        6000
+      );
       const raw = (resp.text || '').replace(/^```html\s*/i, '').replace(/```$/i, '').trim();
       if (raw.includes('<html')) {
         return { html: raw, model: 'Gemini Flash' };
@@ -3522,10 +3676,13 @@ export async function aiProcessHtml(params: {
 
   if (ai) {
     try {
-      const resp = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: `${instruction}\nأعد كود HTML الكامل فقط:\n${params.html.slice(0, 15000)}`,
-      });
+      const resp = await withTimeout(
+        ai.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: `${instruction}\nأعد كود HTML الكامل فقط:\n${params.html.slice(0, 15000)}`,
+        }),
+        5000
+      );
       const raw = (resp.text || '').replace(/^```html\s*/i, '').replace(/```$/i, '').trim();
       if (raw.includes('<')) {
         return { processed_html: raw, provider: 'Gemini Flash' };
@@ -3591,9 +3748,9 @@ export async function analyzePptxBuffer(fileBuffer: Buffer): Promise<{
   let tablesCount = 0;
   let fullText = '';
 
-  for (const sPath of slideFiles) {
-    const xml = await zip.files[sPath].async('string');
-    const $ = cheerio.load(xml, { xmlMode: true });
+  const slideXmlList = await Promise.all(slideFiles.map((sPath) => zip.files[sPath].async('string')));
+  for (let i = 0; i < slideXmlList.length; i++) {
+    const $ = cheerio.load(slideXmlList[i], { xmlMode: true });
     tablesCount += $('a\\:tbl, tbl').length;
     $('a\\:latin, a\\:cs, latin, cs').each((_i, el) => {
       const tf = $(el).attr('typeface');
@@ -3659,11 +3816,14 @@ export async function analyzePptxBuffer(fileBuffer: Buffer): Promise<{
 {"overall_score": 8, "summary": "...", "strengths": ["..."], "weaknesses": ["..."], "slide_suggestions": [{"slide_number": 1, "original_title": "...", "improved_title": "...", "improved_bullets": ["..."], "improvement_reason": "...", "design_tip": "..."}]}
 الشرائح:
 ${JSON.stringify(slides.slice(0, 10)).slice(0, 8000)}`;
-      const resp = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: prompt,
-        config: { responseMimeType: 'application/json' },
-      });
+      const resp = await withTimeout(
+        ai.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: prompt,
+          config: { responseMimeType: 'application/json' },
+        }),
+        4500
+      );
       const parsed = JSON.parse(resp.text || '{}');
       if (parsed && typeof parsed.summary === 'string') {
         analysis = {
@@ -3706,10 +3866,13 @@ export async function pptxChatReply(messages: Array<{ role: string; content: str
         .slice(-8)
         .map((m) => `${m.role === 'assistant' ? 'المساعد' : 'المستخدم'}: ${m.content}`)
         .join('\n');
-      const resp = await ai.models.generateContent({
-        model: 'gemini-2.5-flash',
-        contents: `أنت مساعد استوديو العروض والمستندات الاحترافي. أجب باللغة العربية باختصار ووضوح عملي:\n${historyTxt}`,
-      });
+      const resp = await withTimeout(
+        ai.models.generateContent({
+          model: 'gemini-2.5-flash',
+          contents: `أنت مساعد استوديو العروض والمستندات الاحترافي. أجب باللغة العربية باختصار ووضوح عملي:\n${historyTxt}`,
+        }),
+        5000
+      );
       if (resp.text && resp.text.trim()) return resp.text.trim();
     } catch {
       // fallback
@@ -3923,6 +4086,7 @@ export interface UploadedPptxTemplateMeta {
 
 const UPLOADED_PPTX_CACHE_DIR = path.join(process.cwd(), 'data', 'uploaded_pptx_templates');
 const uploadedPptxMemoryCache = new Map<string, { meta: UploadedPptxTemplateMeta; buffer: Buffer }>();
+const uploadedTemplateHashCache = new Map<string, string>();
 
 function xmlEsc(str: string): string {
   return String(str ?? '')
@@ -3940,7 +4104,7 @@ function getOrderedTemplateSlidePaths(
 ): string[] {
   const relMap = new Map<string, string>();
   if (presRelsXml) {
-    const $rels = cheerio.load(presRelsXml, { xml: true });
+    const $rels = cheerio.load(presRelsXml, { xmlMode: true });
     $rels('Relationship').each((_i, el) => {
       const id = $rels(el).attr('Id') || '';
       const target = $rels(el).attr('Target') || '';
@@ -3953,7 +4117,7 @@ function getOrderedTemplateSlidePaths(
 
   const ordered: string[] = [];
   if (presXml) {
-    const $pres = cheerio.load(presXml, { xml: true });
+    const $pres = cheerio.load(presXml, { xmlMode: true });
     $pres('p\\:sldId, sldId').each((_i, el) => {
       const rid = $pres(el).attr('r:id') || $pres(el).attr('id') || '';
       const mapped = relMap.get(rid);
@@ -4027,7 +4191,6 @@ function sampleRegionVisuals(
   }
   const luma = count ? sumLuma / count : 240;
 
-  // Sample outer palette color quickly from top/bottom ribbons
   const full = ctx.getImageData(0, 0, imgW, imgH).data;
   const colorCounts = new Map<string, number>();
   const fStep = Math.max(16, Math.floor((imgW * imgH) / 1400)) * 4;
@@ -4038,7 +4201,7 @@ function sampleRegionVisuals(
     const maxC = Math.max(r, g, b);
     const minC = Math.min(r, g, b);
     const sat = maxC === 0 ? 0 : (maxC - minC) / maxC;
-    if (sat < 0.25) continue; // skip grays/whites/blacks
+    if (sat < 0.25) continue;
     if (r > 240 && g > 240 && b > 240) continue;
     const qr = Math.round(r / 16) * 16;
     const qg = Math.round(g / 16) * 16;
@@ -4061,7 +4224,15 @@ export async function inspectUploadedPdfAsPptxTemplate(
   fileBuffer: Buffer,
   originalName: string
 ): Promise<UploadedPptxTemplateMeta> {
-  registerStudioCanvasFonts();
+  const sha = createHash('sha256').update(fileBuffer).digest('hex');
+  const cachedTplId = uploadedTemplateHashCache.get(`pdf:${sha}`);
+  if (cachedTplId) {
+    const cachedEntry = getUploadedPptxTemplate(cachedTplId);
+    if (cachedEntry && (!cachedEntry.meta.clean_pages_dir || fs.existsSync(cachedEntry.meta.clean_pages_dir))) {
+      return cachedEntry.meta;
+    }
+  }
+
   const baseName = path.basename(originalName || 'template.pdf', path.extname(originalName || '.pdf')).trim() || 'قالب_PDF';
   const templateId = `tpl_pptx_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
   const cleanDir = path.join(UPLOADED_PPTX_CACHE_DIR, `${templateId}_pages`);
@@ -4071,7 +4242,7 @@ export async function inspectUploadedPdfAsPptxTemplate(
 
   let doc: Awaited<ReturnType<typeof getDocumentProxy>>;
   try {
-    doc = await getDocumentProxy(new Uint8Array(fileBuffer));
+    doc = await getDocumentProxy(new Uint8Array(fileBuffer), { verbosity: 0 });
   } catch {
     throw new Error('تعذرت قراءة ملف PDF — تأكد أن الملف صالح وغير محمي بكلمة مرور.');
   }
@@ -4088,15 +4259,34 @@ export async function inspectUploadedPdfAsPptxTemplate(
   const heightEmu = Math.round(heightIn * 914400);
   const aspectRatio = Math.abs(ratio - 16 / 9) < 0.15 ? '16:9' : Math.abs(ratio - 4 / 3) < 0.15 ? '4:3' : `${widthIn}x${heightIn}`;
 
-  // Analyze text positions per page BEFORE stripping text
+  // Parallel Ghostscript clean JPEG background rendering + parallel PDF.js text-box analysis
+  const targetDpi = Math.max(76, Math.min(104, Math.round(960 / Math.max(4, ptW / 72))));
+  const gsPromise = execFileAsync('gs', [
+    '-dSAFER',
+    '-dBATCH',
+    '-dNOPAUSE',
+    '-dQUIET',
+    '-dFILTERTEXT',
+    '-sDEVICE=jpeg',
+    '-dJPEGQ=84',
+    `-r${targetDpi}`,
+    '-dNumRenderingThreads=4',
+    '-dBufferSpace=64000000',
+    '-dFirstPage=1',
+    `-dLastPage=${totalPages}`,
+    `-sOutputFile=${path.join(cleanDir, 'page_%03d.jpg')}`,
+    tmpPdfPath,
+  ]);
+
   interface PageAnalysis {
     titlePreview: string;
     titleBox: UploadedPdfTextBox;
     bodyBox: UploadedPdfTextBox;
     textCount: number;
   }
-  const pageAnalyses: PageAnalysis[] = [];
-  for (let pNum = 1; pNum <= totalPages; pNum++) {
+  const pageAnalyses: PageAnalysis[] = new Array(totalPages);
+
+  const analyzeOnePage = async (pNum: number): Promise<void> => {
     const pg = pNum === 1 ? p1 : await doc.getPage(pNum);
     const vp = pg.getViewport({ scale: 1 });
     const pw = Math.max(1, vp.width);
@@ -4105,7 +4295,7 @@ export async function inspectUploadedPdfAsPptxTemplate(
     const items = (tc.items as any[])
       .map((it) => {
         const str = String(it.str || '').trim();
-        if (!str || /^[\d٠-٩]{1,2}$/.test(str)) return null; // ignore tiny slide page numbers
+        if (!str || /^[\d٠-٩]{1,2}$/.test(str)) return null;
         const tr = Array.isArray(it.transform) ? it.transform : [16, 0, 0, 16, 0, 0];
         const fontH = Math.max(8, Math.hypot(Number(tr[2] || 0), Number(tr[3] || 0)) || Number(tr[0] || 14));
         const x0 = Number(tr[4] || 0);
@@ -4129,7 +4319,6 @@ export async function inspectUploadedPdfAsPptxTemplate(
       const ty1 = clamp01(Math.min(...titleItems.map((i) => i.y)) - 0.02, 0.03, 0.55);
       const tx2 = clamp01(Math.max(...titleItems.map((i) => i.x2)) + 0.03, tx1 + 0.3, 0.96);
       const ty2 = clamp01(Math.max(...titleItems.map((i) => i.y2)) + 0.02, ty1 + 0.1, 0.6);
-      // Expand horizontally if layout looks full-width
       const spansHalf = tx1 > 0.46;
       titleBox = {
         x: spansHalf ? Math.max(0.51, tx1 - 0.04) : Math.min(tx1, 0.12),
@@ -4163,105 +4352,69 @@ export async function inspectUploadedPdfAsPptxTemplate(
       .replace(/\s+/g, ' ')
       .trim();
 
-    pageAnalyses.push({
+    pageAnalyses[pNum - 1] = {
       titlePreview: previewRaw.slice(0, 60) || `صفحة ${pNum}`,
       titleBox,
       bodyBox,
       textCount: items.length,
-    });
-  }
+    };
+  };
 
-  // Render clean text-free background PNGs via Ghostscript -dFILTERTEXT
-  const targetDpi = Math.max(88, Math.min(144, Math.round(1440 / Math.max(4, ptW / 72))));
-  await execFileAsync('gs', [
-    '-dSAFER',
-    '-dBATCH',
-    '-dNOPAUSE',
-    '-dFILTERTEXT',
-    '-sDEVICE=png16m',
-    `-r${targetDpi}`,
-    '-dFirstPage=1',
-    `-dLastPage=${totalPages}`,
-    `-sOutputFile=${path.join(cleanDir, 'page_%03d.png')}`,
-    tmpPdfPath,
-  ]);
+  const pageAnalysisPromise = (async () => {
+    const BATCH = 8;
+    for (let s = 1; s <= totalPages; s += BATCH) {
+      const e = Math.min(totalPages, s + BATCH - 1);
+      const chunk = Array.from({ length: e - s + 1 }, (_v, k) => s + k);
+      await Promise.all(chunk.map((n) => analyzeOnePage(n)));
+    }
+  })();
+
+  await Promise.all([gsPromise, pageAnalysisPromise]);
   try { fs.unlinkSync(tmpPdfPath); } catch {}
 
   const colorsSet = new Set<string>();
+  // Fast tiny 160x90 color sampling ONLY on up to 3 representative pages in parallel (~15ms)
+  const sampleIndices = Array.from(new Set([0, totalPages > 1 ? 1 : 0, Math.min(2, totalPages - 1)]));
+  const sampleResults = new Map<number, { titleColor: string; bodyColor: string }>();
+
+  await Promise.all(
+    sampleIndices.map(async (idx) => {
+      const jpgPath = path.join(cleanDir, `page_${String(idx + 1).padStart(3, '0')}.jpg`);
+      if (!fs.existsSync(jpgPath)) return;
+      const pa = pageAnalyses[idx];
+      try {
+        const img = await loadImage(jpgPath);
+        const sw = 160;
+        const sh = 90;
+        const cvs = createCanvas(sw, sh);
+        const ctx = cvs.getContext('2d');
+        ctx.drawImage(img, 0, 0, sw, sh);
+
+        const titleSample = sampleRegionVisuals(ctx, sw, sh, pa.titleBox);
+        const bodySample = sampleRegionVisuals(ctx, sw, sh, pa.bodyBox);
+        if (titleSample.dominantAccent && colorsSet.size < 6) colorsSet.add(titleSample.dominantAccent);
+        if (bodySample.dominantAccent && colorsSet.size < 6) colorsSet.add(bodySample.dominantAccent);
+
+        const darkAccents = Array.from(colorsSet).filter((hx) => hexLuma(hx) < 145);
+        const accentPrimary = (darkAccents[0] || '#0F766E').replace('#', '');
+        const titleColor = titleSample.luma < 130 ? (idx === 0 ? 'FACC15' : 'FFFFFF') : (idx === 0 ? '0F172A' : accentPrimary);
+        const bodyColor = bodySample.luma < 130 ? 'FFFFFF' : '0F172A';
+        sampleResults.set(idx, { titleColor, bodyColor });
+      } catch {
+        // fallback defaults
+      }
+    })
+  );
+
+  const coverSampled = sampleResults.get(0) || { titleColor: 'FACC15', bodyColor: '0F172A' };
+  const contentSampled = sampleResults.get(1) || sampleResults.get(2) || { titleColor: '0F766E', bodyColor: '0F172A' };
+
   const slidesSummary: UploadedPptxSlideSummary[] = [];
-
-  // Build authentic editable PPTX from the cleaned PDF background PNGs
-  const pptx = new PptxGenJS();
-  pptx.defineLayout({ name: 'UPLOADED_PDF_LAYOUT', width: widthIn, height: heightIn });
-  pptx.layout = 'UPLOADED_PDF_LAYOUT';
-  pptx.rtlMode = true;
-
   for (let idx = 0; idx < totalPages; idx++) {
-    const pngName = `page_${String(idx + 1).padStart(3, '0')}.png`;
-    const pngPath = path.join(cleanDir, pngName);
+    const jpgName = `page_${String(idx + 1).padStart(3, '0')}.jpg`;
+    const jpgPath = path.join(cleanDir, jpgName);
     const pa = pageAnalyses[idx];
-
-    let titleColor = idx === 0 ? 'FACC15' : '0F766E';
-    let bodyColor = '0F172A';
-
-    if (fs.existsSync(pngPath)) {
-      const img = await loadImage(pngPath);
-      const cvs = createCanvas(img.width, img.height);
-      const ctx = cvs.getContext('2d');
-      ctx.drawImage(img, 0, 0);
-
-      const titleSample = sampleRegionVisuals(ctx, img.width, img.height, pa.titleBox);
-      const bodySample = sampleRegionVisuals(ctx, img.width, img.height, pa.bodyBox);
-      if (titleSample.dominantAccent && colorsSet.size < 6) {
-        colorsSet.add(titleSample.dominantAccent);
-      }
-      if (bodySample.dominantAccent && colorsSet.size < 6) {
-        colorsSet.add(bodySample.dominantAccent);
-      }
-
-      const darkAccents = Array.from(colorsSet).filter((hx) => hexLuma(hx) < 145);
-      const accentPrimary = (darkAccents[0] || '#0F766E').replace('#', '');
-      titleColor = titleSample.luma < 130 ? (idx === 0 ? 'FACC15' : 'FFFFFF') : (idx === 0 ? '0F172A' : accentPrimary);
-      bodyColor = bodySample.luma < 130 ? 'FFFFFF' : '0F172A';
-    }
-
-    const slide = pptx.addSlide();
-    if (fs.existsSync(pngPath)) {
-      slide.addImage({
-        path: pngPath,
-        x: 0,
-        y: 0,
-        w: widthIn,
-        h: heightIn,
-      });
-    }
-
-    slide.addText(pa.titlePreview || `عنوان الشريحة ${idx + 1}`, {
-      x: Math.round(pa.titleBox.x * widthIn * 100) / 100,
-      y: Math.round(pa.titleBox.y * heightIn * 100) / 100,
-      w: Math.round(pa.titleBox.w * widthIn * 100) / 100,
-      h: Math.round(pa.titleBox.h * heightIn * 100) / 100,
-      fontFace: 'Cairo',
-      fontSize: idx === 0 ? 30 : 24,
-      bold: true,
-      color: titleColor,
-      align: idx === 0 ? 'center' : 'right',
-      valign: 'middle',
-      rtlMode: true,
-    });
-
-    slide.addText(`محتوى الشريحة ${idx + 1}`, {
-      x: Math.round(pa.bodyBox.x * widthIn * 100) / 100,
-      y: Math.round(pa.bodyBox.y * heightIn * 100) / 100,
-      w: Math.round(pa.bodyBox.w * widthIn * 100) / 100,
-      h: Math.round(pa.bodyBox.h * heightIn * 100) / 100,
-      fontFace: 'Cairo',
-      fontSize: 16,
-      color: bodyColor,
-      align: idx === 0 ? 'center' : 'right',
-      valign: 'top',
-      rtlMode: true,
-    });
+    const pickedColors = sampleResults.get(idx) || (idx === 0 ? coverSampled : contentSampled);
 
     let role: 'cover' | 'content' | 'closing' = 'content';
     if (idx === 0) {
@@ -4287,13 +4440,12 @@ export async function inspectUploadedPdfAsPptxTemplate(
       role,
       title_box: pa.titleBox,
       body_box: pa.bodyBox,
-      title_color: `#${titleColor}`,
-      body_color: `#${bodyColor}`,
-      clean_bg_path: pngPath,
+      title_color: `#${pickedColors.titleColor}`,
+      body_color: `#${pickedColors.bodyColor}`,
+      clean_bg_path: jpgPath,
     });
   }
 
-  // Pick best full-width clean content page as recommended template slide (prefer wide clean page like page 2 over right-only split pages)
   let recIdx = totalPages > 1 ? 1 : 0;
   let bestScore = -999;
   for (let i = 1; i < slidesSummary.length; i++) {
@@ -4307,7 +4459,6 @@ export async function inspectUploadedPdfAsPptxTemplate(
     }
   }
 
-  const pptxBuf = (await pptx.write({ outputType: 'nodebuffer' })) as Buffer;
   const rawPalette = colorsSet.size ? Array.from(colorsSet) : ['#1E3A8A', '#0F766E', '#F59E0B'];
   const darkFirst = rawPalette.filter((hx) => hexLuma(hx) < 145);
   const brightRest = rawPalette.filter((hx) => hexLuma(hx) >= 145);
@@ -4333,9 +4484,14 @@ export async function inspectUploadedPdfAsPptxTemplate(
     created_at: new Date().toISOString(),
   };
 
-  fs.writeFileSync(path.join(UPLOADED_PPTX_CACHE_DIR, `${templateId}.pptx`), pptxBuf);
+  // Skip building/zipping giant upfront .pptx during PDF inspect — built on-demand in ~80ms during export!
   fs.writeFileSync(path.join(UPLOADED_PPTX_CACHE_DIR, `${templateId}.json`), JSON.stringify(meta, null, 2), 'utf-8');
-  uploadedPptxMemoryCache.set(templateId, { meta, buffer: pptxBuf });
+  uploadedPptxMemoryCache.set(templateId, { meta, buffer: Buffer.alloc(0) });
+  if (uploadedTemplateHashCache.size >= 24) {
+    const oldest = uploadedTemplateHashCache.keys().next().value;
+    if (oldest) uploadedTemplateHashCache.delete(oldest);
+  }
+  uploadedTemplateHashCache.set(`pdf:${sha}`, templateId);
 
   return meta;
 }
@@ -4351,6 +4507,13 @@ export async function inspectUploadedPptxTemplate(
     return inspectUploadedPdfAsPptxTemplate(fileBuffer, originalName);
   }
 
+  const sha = createHash('sha256').update(fileBuffer).digest('hex');
+  const cachedTplId = uploadedTemplateHashCache.get(`pptx:${sha}`);
+  if (cachedTplId) {
+    const cachedEntry = getUploadedPptxTemplate(cachedTplId);
+    if (cachedEntry) return cachedEntry.meta;
+  }
+
   let zip: JSZip;
   try {
     zip = await JSZip.loadAsync(fileBuffer);
@@ -4363,12 +4526,17 @@ export async function inspectUploadedPptxTemplate(
     throw new Error('الملف المرفوع لا يحتوي على بنية عرض تقديمي صالحة (ppt/presentation.xml مفقود).');
   }
 
-  const presXml = await presFile.async('string');
-  const presRelsXml = zip.files['ppt/_rels/presentation.xml.rels']
-    ? await zip.files['ppt/_rels/presentation.xml.rels'].async('string')
-    : '';
+  const [presXml, presRelsXml, themeXml] = await Promise.all([
+    presFile.async('string'),
+    zip.files['ppt/_rels/presentation.xml.rels']
+      ? zip.files['ppt/_rels/presentation.xml.rels'].async('string')
+      : Promise.resolve(''),
+    zip.files['ppt/theme/theme1.xml']
+      ? zip.files['ppt/theme/theme1.xml'].async('string')
+      : Promise.resolve(''),
+  ]);
 
-  const $pres = cheerio.load(presXml, { xml: true });
+  const $pres = cheerio.load(presXml, { xmlMode: true });
   const sldSzEl = $pres('p\\:sldSz, sldSz').first();
   const widthEmu = Number(sldSzEl.attr('cx')) || 12192000;
   const heightEmu = Number(sldSzEl.attr('cy')) || 6858000;
@@ -4380,10 +4548,8 @@ export async function inspectUploadedPptxTemplate(
   const colorsSet = new Set<string>();
   const fontsSet = new Set<string>();
 
-  const themeFile = zip.files['ppt/theme/theme1.xml'];
-  if (themeFile) {
-    const themeXml = await themeFile.async('string');
-    const $theme = cheerio.load(themeXml, { xml: true });
+  if (themeXml) {
+    const $theme = cheerio.load(themeXml, { xmlMode: true });
     $theme('a\\:srgbClr, srgbClr').each((_i, el) => {
       const v = ($theme(el).attr('val') || '').trim();
       if (/^[0-9A-Fa-f]{6}$/.test(v) && v.toUpperCase() !== 'FFFFFF' && v.toUpperCase() !== '000000') {
@@ -4401,11 +4567,14 @@ export async function inspectUploadedPptxTemplate(
     throw new Error('لم يتم العثور على شرائح داخل ملف القالب المرفوع.');
   }
 
+  // Read all slide XMLs in parallel
+  const slideXmlList = await Promise.all(slidePaths.map((sPath) => zip.files[sPath].async('string')));
+
   const slidesSummary: UploadedPptxSlideSummary[] = [];
   for (let idx = 0; idx < slidePaths.length; idx++) {
     const sPath = slidePaths[idx];
-    const sXml = await zip.files[sPath].async('string');
-    const $s = cheerio.load(sXml, { xml: true });
+    const sXml = slideXmlList[idx];
+    const $s = cheerio.load(sXml, { xmlMode: true });
 
     $s('a\\:srgbClr, srgbClr').each((_i, el) => {
       const v = ($s(el).attr('val') || '').trim();
@@ -4510,6 +4679,11 @@ export async function inspectUploadedPptxTemplate(
   fs.writeFileSync(path.join(UPLOADED_PPTX_CACHE_DIR, `${templateId}.pptx`), fileBuffer);
   fs.writeFileSync(path.join(UPLOADED_PPTX_CACHE_DIR, `${templateId}.json`), JSON.stringify(meta, null, 2), 'utf-8');
   uploadedPptxMemoryCache.set(templateId, { meta, buffer: fileBuffer });
+  if (uploadedTemplateHashCache.size >= 24) {
+    const oldest = uploadedTemplateHashCache.keys().next().value;
+    if (oldest) uploadedTemplateHashCache.delete(oldest);
+  }
+  uploadedTemplateHashCache.set(`pptx:${sha}`, templateId);
 
   return meta;
 }
@@ -4524,12 +4698,19 @@ export function getUploadedPptxTemplate(
 
   const pptxPath = path.join(UPLOADED_PPTX_CACHE_DIR, `${cleanId}.pptx`);
   const metaPath = path.join(UPLOADED_PPTX_CACHE_DIR, `${cleanId}.json`);
-  if (fs.existsSync(pptxPath) && fs.existsSync(metaPath)) {
+  if (fs.existsSync(metaPath)) {
     try {
-      const buffer = fs.readFileSync(pptxPath);
       const meta = JSON.parse(fs.readFileSync(metaPath, 'utf-8')) as UploadedPptxTemplateMeta;
-      uploadedPptxMemoryCache.set(cleanId, { meta, buffer });
-      return { meta, buffer };
+      if (meta.source_type === 'pdf') {
+        const buffer = fs.existsSync(pptxPath) ? fs.readFileSync(pptxPath) : Buffer.alloc(0);
+        uploadedPptxMemoryCache.set(cleanId, { meta, buffer });
+        return { meta, buffer };
+      }
+      if (fs.existsSync(pptxPath)) {
+        const buffer = fs.readFileSync(pptxPath);
+        uploadedPptxMemoryCache.set(cleanId, { meta, buffer });
+        return { meta, buffer };
+      }
     } catch {
       return null;
     }
@@ -4625,6 +4806,256 @@ function buildInjectedTableGraphicFrameXml(opts: {
   return `<p:graphicFrame><p:nvGraphicFramePr><p:cNvPr id="${opts.id}" name="${xmlEsc(opts.name)}"/><p:cNvGraphicFramePr><a:graphicFrameLocks noGrp="1"/></p:cNvGraphicFramePr><p:nvPr/></p:nvGraphicFramePr><p:xfrm><a:off x="${Math.round(opts.x)}" y="${Math.round(opts.y)}"/><a:ext cx="${Math.round(opts.w)}" cy="${Math.round(rowH * rows.length)}"/></p:xfrm><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/table"><a:tbl><a:tblPr firstRow="1" bandRow="1" rtl="1"/><a:tblGrid>${gridCols}</a:tblGrid>${rowsXml}</a:tbl></a:graphicData></a:graphic></p:graphicFrame>`;
 }
 
+async function buildPdfBackedTemplatePptx(params: {
+  meta: UploadedPptxTemplateMeta;
+  outputDir: string;
+  slides: SlideItem[];
+  coverData?: Record<string, string> | null;
+  templateImages?: string[];
+  fontName?: string;
+  bodyFontSize?: number;
+  filenamePrefix?: string;
+  contentSlideIndex?: number;
+}): Promise<{ filename: string; filePath: string; themeName: string; layout: string }> {
+  const { meta } = params;
+  fs.mkdirSync(params.outputDir, { recursive: true });
+  const PptxCtor = (PptxGenJS as unknown as { default?: typeof PptxGenJS }).default || PptxGenJS;
+  const pptx = new PptxCtor();
+  const widthIn = meta.width_in || 13.333;
+  const heightIn = meta.height_in || 7.5;
+  pptx.defineLayout({ name: 'UPLOADED_PDF_DIRECT', width: widthIn, height: heightIn });
+  pptx.layout = 'UPLOADED_PDF_DIRECT';
+  pptx.rtlMode = true;
+
+  const primaryHex = (meta.colors[0] || '#1E3A8A').replace('#', '');
+  const fontFace = params.fontName && params.fontName !== 'auto' ? params.fontName : (meta.fonts[0] || 'Cairo');
+  const bodySize = Math.max(11, Math.min(30, params.bodyFontSize || 17));
+  const images = (params.templateImages || []).filter((img) => /^data:image\/(png|jpeg|jpg|webp|gif)/i.test(img));
+  const cover = params.coverData || {};
+
+  const targetSlides: SlideItem[] = params.slides.length
+    ? params.slides
+    : [{ title: params.filenamePrefix || meta.name, bullets: ['محتوى العرض التقديمي'], slide_type: 'title' }];
+
+  const contentPool = meta.slides_summary
+    .filter((s) => s.role !== 'cover' && s.role !== 'closing')
+    .map((s) => s.index);
+  if (contentPool.length === 0) {
+    for (let k = (meta.slides_summary.length > 1 ? 1 : 0); k < meta.slides_summary.length; k++) {
+      contentPool.push(k);
+    }
+  }
+  const closingIdx = meta.slides_summary.find((s) => s.role === 'closing')?.index ?? -1;
+
+  const pickSourceIdx = (targetIdx: number): number => {
+    const sl = targetSlides[targetIdx];
+    if (targetIdx === 0) return 0;
+    if (
+      targetIdx === targetSlides.length - 1 &&
+      closingIdx >= 0 &&
+      sl.slide_type === 'closing' &&
+      !sl.table_data?.length &&
+      (sl.bullets || []).length <= 4
+    ) {
+      return closingIdx;
+    }
+    const reqIdx = params.contentSlideIndex;
+    if (reqIdx === -2 && contentPool.length > 0) {
+      return contentPool[(targetIdx - 1) % contentPool.length];
+    }
+    if (typeof reqIdx === 'number' && reqIdx >= 0 && reqIdx < meta.slides_summary.length) {
+      return reqIdx;
+    }
+    return Math.max(0, Math.min(meta.slides_summary.length - 1, meta.recommended_content_slide_index));
+  };
+
+  for (let i = 0; i < targetSlides.length; i++) {
+    const slideData = targetSlides[i];
+    const srcIdx = pickSourceIdx(i);
+    const bgSummary = meta.slides_summary[srcIdx] || meta.slides_summary[0];
+    const slide = pptx.addSlide();
+
+    if (bgSummary?.clean_bg_path && fs.existsSync(bgSummary.clean_bg_path)) {
+      slide.addImage({ path: bgSummary.clean_bg_path, x: 0, y: 0, w: widthIn, h: heightIn });
+    } else {
+      slide.background = { color: i === 0 ? primaryHex : 'FFFFFF' };
+    }
+
+    const isCover = i === 0;
+    const tBox = bgSummary?.title_box || (isCover ? { x: 0.1, y: 0.24, w: 0.8, h: 0.2 } : { x: 0.08, y: 0.05, w: 0.84, h: 0.14 });
+    const bBox = bgSummary?.body_box || (isCover ? { x: 0.15, y: 0.48, w: 0.7, h: 0.36 } : { x: 0.08, y: 0.23, w: 0.84, h: 0.68 });
+    const tCol = (bgSummary?.title_color || (isCover ? '#FACC15' : `#${primaryHex}`)).replace('#', '');
+    const bCol = (bgSummary?.body_color || '#0F172A').replace('#', '');
+
+    const rawTitle = isCover ? (cover.title || slideData.title || meta.name) : (slideData.title || `شريحة ${i + 1}`);
+    const titleSizePt =
+      slideData.adjusted_title_font_pt ||
+      (isCover ? (rawTitle.length > 48 ? 28 : 34) : (rawTitle.length > 56 ? 20 : 24));
+
+    slide.addText(rawTitle, {
+      x: tBox.x * widthIn,
+      y: tBox.y * heightIn,
+      w: tBox.w * widthIn,
+      h: tBox.h * heightIn,
+      fontFace,
+      fontSize: titleSizePt,
+      bold: true,
+      color: tCol,
+      align: isCover ? 'center' : 'right',
+      valign: 'middle',
+      rtlMode: true,
+    });
+
+    const hasTable = Array.isArray(slideData.table_data) && slideData.table_data.length > 0;
+    const hasChart =
+      slideData.slide_type === 'chart' &&
+      Array.isArray(slideData.chart_labels) &&
+      slideData.chart_labels.length > 0 &&
+      ((Array.isArray(slideData.chart_series) && slideData.chart_series.length > 0) ||
+        (Array.isArray(slideData.chart_values) && slideData.chart_values.length > 0));
+
+    const bx = bBox.x * widthIn;
+    const by = bBox.y * heightIn;
+    const bw = Math.max(3, bBox.w * widthIn);
+    const bh = Math.max(1.8, bBox.h * heightIn);
+
+    if (hasChart && slideData.chart_labels) {
+      const labels = slideData.chart_labels.slice(0, 10);
+      const rawSeries =
+        Array.isArray(slideData.chart_series) && slideData.chart_series.length > 0
+          ? slideData.chart_series
+          : [{ name: slideData.chart_title || 'القيم', values: slideData.chart_values || [] }];
+      const chartData = rawSeries.map((sr, si) => ({
+        name: String(sr.name || `السلسلة ${si + 1}`).slice(0, 32),
+        labels,
+        values: labels.map((_l, li) => {
+          const v = Number(sr.values?.[li]);
+          return Number.isFinite(v) ? v : 0;
+        }),
+      }));
+      const cTypeKey = String(slideData.chart_type || 'bar').toLowerCase();
+      const chartKind =
+        cTypeKey === 'pie' ? pptx.ChartType.pie : cTypeKey === 'line' ? pptx.ChartType.line : pptx.ChartType.bar;
+      slide.addChart(chartKind, chartData, {
+        x: bx,
+        y: by,
+        w: bw,
+        h: bh,
+        title: slideData.chart_title || slideData.title || '',
+        showTitle: Boolean(slideData.chart_title),
+        titleFontFace: fontFace,
+        titleFontSize: 13,
+        catAxisLabelFontFace: fontFace,
+        valAxisLabelFontFace: fontFace,
+        legendFontFace: fontFace,
+        chartColors: (meta.colors.length ? meta.colors : ['#1E3A8A', '#F59E0B', '#0EA5E9']).map((c) => c.replace('#', '')),
+        showLegend: chartData.length > 1 || cTypeKey === 'pie',
+        legendPos: 'b',
+        showValue: cTypeKey !== 'line',
+        showPercent: cTypeKey === 'pie',
+      });
+    } else if (hasTable && slideData.table_data) {
+      const tableRowsData = slideData.table_data.slice(0, 12);
+      const tblFontSize = tableRowsData.length > 8 ? 10 : 12;
+      const rows = tableRowsData.map((row, rIdx) =>
+        row.slice(0, 7).map((cell) => ({
+          text: String(cell || ''),
+          options: {
+            fill: { color: rIdx === 0 ? primaryHex : rIdx % 2 === 0 ? 'F8FAFC' : 'FFFFFF' },
+            color: rIdx === 0 ? 'FFFFFF' : '0F172A',
+            bold: rIdx === 0,
+            fontSize: tblFontSize,
+            fontFace,
+            align: 'right' as const,
+            valign: 'middle' as const,
+          },
+        }))
+      );
+      slide.addTable(rows, { x: bx, y: by, w: bw, border: { type: 'solid', color: 'CBD5E1', pt: 1 } });
+    } else {
+      const bulletsList: string[] = [];
+      if (isCover) {
+        if (slideData.subtitle) bulletsList.push(slideData.subtitle);
+        if (Array.isArray(slideData.cover_meta) && slideData.cover_meta.length) bulletsList.push(...slideData.cover_meta.slice(0, 4));
+        if (cover.subtitle) bulletsList.push(cover.subtitle);
+        if (cover.org) bulletsList.push(`الجهة: ${cover.org}`);
+        if (cover.presenter) bulletsList.push(`إعداد: ${cover.presenter}`);
+        if (cover.date) bulletsList.push(cover.date);
+        if (!bulletsList.length && Array.isArray(slideData.bullets)) bulletsList.push(...slideData.bullets.slice(0, 4));
+      } else if (Array.isArray(slideData.bullets) && slideData.bullets.length > 0) {
+        bulletsList.push(...slideData.bullets.filter(Boolean).slice(0, 10));
+      } else if (slideData.diagram?.nodes?.length) {
+        for (const nd of slideData.diagram.nodes.slice(0, 8)) {
+          if (nd?.label) bulletsList.push(nd.label);
+        }
+      }
+      if (bulletsList.length > 0) {
+        const totalChars = bulletsList.join(' ').length;
+        const effFontPt =
+          slideData.adjusted_body_font_pt ||
+          (isCover
+            ? 16
+            : totalChars > 650 || bulletsList.length > 7
+              ? Math.max(11, bodySize - 5)
+              : totalChars > 400 || bulletsList.length > 5
+                ? Math.max(13, bodySize - 3)
+                : bodySize);
+        const effSpacePt = slideData.adjusted_para_space_pt ?? (isCover ? 6 : 8);
+        const runs: PptxGenJS.TextProps[] = bulletsList.map((line) => ({
+          text: isCover ? line : `• ${line}`,
+          options: {
+            fontSize: effFontPt,
+            fontFace,
+            color: bCol,
+            bold: isCover,
+            breakLine: true,
+            paraSpaceAfter: effSpacePt,
+          },
+        }));
+        slide.addText(runs, {
+          x: bx,
+          y: by,
+          w: bw,
+          h: bh,
+          align: isCover ? 'center' : 'right',
+          valign: 'top',
+          rtlMode: true,
+        });
+      }
+    }
+
+    const slideImgData = slideData.image_data || (i === 0 ? images[0] : images.length > 1 ? images[(i % (images.length - 1)) + 1] : '');
+    if (slideImgData && /^data:image\/(png|jpeg|jpg|webp|gif);base64,/i.test(slideImgData)) {
+      try {
+        slide.addImage({
+          data: slideImgData,
+          x: widthIn * 0.05,
+          y: heightIn * 0.65,
+          w: widthIn * 0.22,
+          h: heightIn * 0.28,
+        });
+      } catch {
+        // ignore bad image
+      }
+    }
+  }
+
+  const safeBase = (params.filenamePrefix || meta.name || 'presentation')
+    .replace(/[^a-zA-Z0-9\u0600-\u06FF_-]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48) || 'presentation';
+  const filename = `${safeBase}_${Date.now()}.pptx`;
+  const filePath = path.join(params.outputDir, filename);
+  await pptx.writeFile({ fileName: filePath, compression: false });
+
+  return {
+    filename,
+    filePath,
+    themeName: `قالب PDF مرفوع: ${meta.name}`,
+    layout: 'uploaded_pdf_template',
+  };
+}
+
 export async function buildPptxFromUploadedTemplate(params: {
   templateId: string;
   outputDir: string;
@@ -4642,33 +5073,52 @@ export async function buildPptxFromUploadedTemplate(params: {
     throw new Error('لم يتم العثور على القالب المرفوع. يرجى إعادة رفع ملف القالب (.pptx) مرة أخرى.');
   }
 
+  if (
+    tplEntry.meta.source_type === 'pdf' &&
+    tplEntry.meta.slides_summary.some((s) => s.clean_bg_path && fs.existsSync(s.clean_bg_path))
+  ) {
+    return buildPdfBackedTemplatePptx({
+      meta: tplEntry.meta,
+      outputDir: params.outputDir,
+      slides: params.slides,
+      coverData: params.coverData,
+      templateImages: params.templateImages,
+      fontName: params.fontName,
+      bodyFontSize: params.bodyFontSize,
+      filenamePrefix: params.filenamePrefix,
+      contentSlideIndex: params.contentSlideIndex,
+    });
+  }
+
   fs.mkdirSync(params.outputDir, { recursive: true });
   const zip = await JSZip.loadAsync(tplEntry.buffer);
 
-  const presXml = await zip.files['ppt/presentation.xml'].async('string');
-  const presRelsXml = zip.files['ppt/_rels/presentation.xml.rels']
-    ? await zip.files['ppt/_rels/presentation.xml.rels'].async('string')
-    : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
-  const ctXml = zip.files['[Content_Types].xml']
-    ? await zip.files['[Content_Types].xml'].async('string')
-    : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>';
+  const [presXml, presRelsXml, ctXml] = await Promise.all([
+    zip.files['ppt/presentation.xml'].async('string'),
+    zip.files['ppt/_rels/presentation.xml.rels']
+      ? zip.files['ppt/_rels/presentation.xml.rels'].async('string')
+      : Promise.resolve('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>'),
+    zip.files['[Content_Types].xml']
+      ? zip.files['[Content_Types].xml'].async('string')
+      : Promise.resolve('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"></Types>'),
+  ]);
 
   const sourceSlidePaths = getOrderedTemplateSlidePaths(zip, presXml, presRelsXml);
   if (sourceSlidePaths.length === 0) {
     throw new Error('القالب المرفوع لا يحتوي على أي شرائح قابلة للاستخدام.');
   }
 
-  const sourceSlidesXml: string[] = [];
-  const sourceSlidesRels: string[] = [];
-  for (const sPath of sourceSlidePaths) {
-    sourceSlidesXml.push(await zip.files[sPath].async('string'));
-    const relsPath = sPath.replace('ppt/slides/', 'ppt/slides/_rels/') + '.rels';
-    sourceSlidesRels.push(
-      zip.files[relsPath]
-        ? await zip.files[relsPath].async('string')
-        : '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>'
-    );
-  }
+  const [sourceSlidesXml, sourceSlidesRels] = await Promise.all([
+    Promise.all(sourceSlidePaths.map((sPath) => zip.files[sPath].async('string'))),
+    Promise.all(
+      sourceSlidePaths.map((sPath) => {
+        const relsPath = sPath.replace('ppt/slides/', 'ppt/slides/_rels/') + '.rels';
+        return zip.files[relsPath]
+          ? zip.files[relsPath].async('string')
+          : Promise.resolve('<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>');
+      })
+    ),
+  ]);
 
   const meta = tplEntry.meta;
   const cx = meta.width_emu || 12192000;
@@ -5180,7 +5630,11 @@ export async function buildPptxFromUploadedTemplate(params: {
   zip.file('ppt/presentation.xml', $pres.xml());
   zip.file('[Content_Types].xml', $ct.xml());
 
-  const outBuf = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+  const outBuf = await zip.generateAsync({
+    type: 'nodebuffer',
+    compression: 'DEFLATE',
+    compressionOptions: { level: 1 },
+  });
   const safeBase = (params.filenamePrefix || meta.name || 'presentation')
     .replace(/[^a-zA-Z0-9\u0600-\u06FF_-]+/g, '_')
     .replace(/^_+|_+$/g, '')
@@ -5519,7 +5973,7 @@ export async function buildSlidePdfFile(params: {
       ctx.fillText(`${i + 1} / ${targetSlides.length}`, 36, ch - 26);
     }
 
-    const jpegBuf = cvs.toBuffer('image/jpeg', 92);
+    const jpegBuf = cvs.toBuffer('image/jpeg', 84);
     const pdfImg = await pdfDoc.embedJpg(jpegBuf);
     const pdfPage = pdfDoc.addPage([pdfPageW, pdfPageH]);
     pdfPage.drawImage(pdfImg, { x: 0, y: 0, width: pdfPageW, height: pdfPageH });
