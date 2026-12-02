@@ -1177,8 +1177,60 @@ textarea.inp{resize:vertical;min-height:60px;line-height:1.9;}
   }
 }
 
+/* طباعة كشف الدرجات الشهرية */
+@media print {
+  body.print-mode-monthly {
+    background: #fff !important;
+    padding: 0 !important;
+    margin: 0 !important;
+  }
+  body.print-mode-monthly .appbar,
+  body.print-mode-monthly .tabs-container,
+  body.print-mode-monthly .tabs,
+  body.print-mode-monthly main,
+  body.print-mode-monthly .pwa-notify-card,
+  body.print-mode-monthly .modal,
+  body.print-mode-monthly .busy,
+  body.print-mode-monthly .toast {
+    display: none !important;
+  }
+  body.print-mode-monthly #printRoot {
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 auto !important;
+    padding: 0 !important;
+    background: #fff !important;
+    direction: rtl !important;
+  }
+  body.print-mode-monthly #printRoot .monthly-sheet {
+    box-shadow: none !important;
+    width: 100% !important;
+    min-height: auto !important;
+    padding: 5mm 8mm !important;
+    margin: 0 auto !important;
+  }
+  body.print-mode-monthly #printRoot .monthly-sheet .editable:hover,
+  body.print-mode-monthly #printRoot .monthly-sheet .editable:focus {
+    background: none !important;
+    border-bottom: none !important;
+  }
+  body.print-mode-monthly #printRoot .monthly-sheet th,
+  body.print-mode-monthly #printRoot .monthly-sheet .sub-header-num,
+  body.print-mode-monthly #printRoot .monthly-sheet .col-avg {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+  body.print-mode-monthly #printRoot .monthly-sheet .low-score {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+    border-color: #d90429 !important;
+    color: #d90429 !important;
+  }
+}
+
 /* قواعد إظهار وإخفاء التبويبات بشكل قطعي */
-#tab-edit[hidden], #tab-preview[hidden], #tab-analysis[hidden] {
+#tab-edit[hidden], #tab-preview[hidden], #tab-analysis[hidden], #tab-monthly[hidden] {
   display: none !important;
 }
 #tab-edit:not([hidden]) {
@@ -1190,9 +1242,214 @@ textarea.inp{resize:vertical;min-height:60px;line-height:1.9;}
 #tab-analysis:not([hidden]) {
   display: block !important;
 }
+#tab-monthly:not([hidden]) {
+  display: flex !important;
+  flex-direction: column;
+  align-items: center;
+  padding: 6px 0 24px;
+}
 .tab-btn, .tab-icon, .tab-label {
   cursor: pointer;
   pointer-events: auto;
+}
+
+/* ===== تنسيقات كشف الدرجات الشهرية (رصد أعمال السنة) المطابقة ===== */
+#tab-monthly .monthly-controls {
+  margin-bottom: 15px;
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  justify-content: center;
+}
+#tab-monthly .monthly-btn {
+  background-color: #1a5276;
+  color: white;
+  border: none;
+  padding: 10px 20px;
+  border-radius: 6px;
+  cursor: pointer;
+  font-size: 15px;
+  font-weight: bold;
+  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+  box-shadow: 0 2px 5px rgba(0,0,0,0.2);
+  transition: background 0.3s;
+}
+#tab-monthly .monthly-btn:hover {
+  background-color: #154360;
+}
+#tab-monthly .monthly-btn-clear {
+  background-color: #922b21;
+}
+#tab-monthly .monthly-btn-clear:hover {
+  background-color: #78281f;
+}
+#tab-monthly .monthly-sheet-wrap {
+  width: 100%;
+  overflow-x: auto;
+  display: flex;
+  justify-content: center;
+  padding-bottom: 8px;
+}
+.monthly-sheet {
+  width: 210mm;
+  min-width: 210mm;
+  min-height: 297mm;
+  background: white;
+  padding: 10mm 12mm;
+  box-shadow: 0 0 15px rgba(0, 0, 0, 0.15);
+  position: relative;
+  color: #000;
+  direction: rtl;
+}
+.monthly-sheet,
+.monthly-sheet * {
+  box-sizing: border-box;
+  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+}
+.monthly-sheet .header {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  margin-bottom: 8px;
+  font-size: 13px;
+  font-weight: bold;
+  line-height: 1.6;
+}
+.monthly-sheet .header-right {
+  text-align: right;
+  width: 35%;
+}
+.monthly-sheet .header-center {
+  text-align: center;
+  width: 30%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+.monthly-sheet .basmala {
+  font-size: 12px;
+  margin-bottom: 4px;
+}
+.monthly-sheet .emblem {
+  width: 65px;
+  height: 45px;
+  border: 1px dashed #999;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  color: #666;
+  margin-bottom: 4px;
+}
+.monthly-sheet .header-left {
+  text-align: right;
+  width: 33%;
+  padding-right: 15px;
+}
+.monthly-sheet .editable {
+  outline: none;
+  border-bottom: 1px dashed transparent;
+  padding: 0 3px;
+  min-width: 26px;
+  display: inline-block;
+  transition: all 0.2s;
+}
+.monthly-sheet .editable:hover,
+.monthly-sheet .editable:focus {
+  background-color: #fff9c4;
+  border-bottom: 1px dashed #333;
+}
+.monthly-sheet .title-bar {
+  text-align: center;
+  font-size: 15px;
+  font-weight: bold;
+  margin: 6px 0 10px 0;
+  text-decoration: underline;
+  text-underline-offset: 4px;
+}
+.monthly-sheet table {
+  width: 100%;
+  border-collapse: collapse;
+  table-layout: fixed;
+  font-size: 12px;
+  margin: 0;
+}
+.monthly-sheet th,
+.monthly-sheet td {
+  border: 1.2px solid #000;
+  text-align: center;
+  vertical-align: middle;
+  padding: 1px;
+  height: 22px;
+  overflow: hidden;
+  color: #000;
+}
+.monthly-sheet th {
+  background-color: #f4f4f4;
+  font-weight: bold;
+}
+.monthly-sheet .vertical-text {
+  writing-mode: vertical-rl;
+  transform: rotate(180deg);
+  white-space: nowrap;
+  font-size: 10px;
+  padding: 3px 0;
+  height: 48px;
+  margin: 0 auto;
+}
+.monthly-sheet .sub-header-num th,
+.monthly-sheet .sub-header-num {
+  font-size: 10px;
+  background-color: #eaeaea;
+  height: 18px;
+}
+.monthly-sheet .col-id { width: 24px; }
+.monthly-sheet .col-name { width: 175px; }
+.monthly-sheet .col-grade { width: 22px; }
+.monthly-sheet .col-total { width: 26px; font-weight: bold; }
+.monthly-sheet .col-avg { width: 32px; font-weight: bold; background-color: #fafafa; }
+.monthly-sheet .col-final { width: 34px; }
+.monthly-sheet .student-name {
+  text-align: right;
+  padding-right: 5px;
+  font-weight: 600;
+  font-size: 11.5px;
+  white-space: nowrap;
+}
+.monthly-sheet td[contenteditable="true"] {
+  cursor: text;
+  outline: none;
+}
+.monthly-sheet td[contenteditable="true"]:focus {
+  background-color: #e8f4f8;
+}
+.monthly-sheet .low-score {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 21px;
+  height: 20px;
+  border: 1.8px solid #d90429;
+  border-radius: 50%;
+  color: #d90429;
+  font-weight: bold;
+  font-size: 11px;
+}
+.monthly-sheet .normal-score {
+  font-weight: bold;
+  font-size: 11.5px;
+  color: #000;
+}
+.monthly-sheet .footer {
+  margin-top: 15px;
+  display: flex;
+  justify-content: flex-end;
+  padding-left: 40px;
+  font-weight: bold;
+  font-size: 14px;
+}
+.monthly-sheet .teacher-sign {
+  text-align: center;
 }
 
 /* تنسيقات أدوات القوالب والخط المصغرة في نافذة المعاينة (نصف الحجم الحالي) */
@@ -1860,6 +2117,10 @@ body.layout-canva #tab-analysis .summary-row.q-grades-row td {
       <span class="tab-icon">📊</span>
       <span class="tab-label">التحليل الآلي والتلقائي لدرجات الطلاب ومستواهم</span>
     </button>
+    <button type="button" data-tab="monthly" class="tab-btn" role="tab" aria-selected="false" title="كشف الدرجات الشهرية (رصد أعمال السنة - قالب فارغ)">
+      <span class="tab-icon">📑</span>
+      <span class="tab-label">كشف الدرجات الشهرية</span>
+    </button>
   </div>
 </div>
 
@@ -2331,6 +2592,107 @@ body.layout-canva #tab-analysis .summary-row.q-grades-row td {
           <tr><td colspan="5" style="text-align: center; color: #777; padding: 15px;">لا يوجد طلاب في هذه الفئة حالياً (أو لم يتم إدخال درجات كافية).</td></tr>
         </tbody>
       </table>
+    </div>
+  </section>
+
+  <!-- ========================================================
+       قسم كشف الدرجات الشهرية (رصد أعمال السنة - قالب فارغ)
+       ======================================================== -->
+  <section id="tab-monthly" hidden>
+    <div class="monthly-controls">
+      <button type="button" class="monthly-btn" onclick="printMonthlySheet()">🖨️ طباعة الكشف / حفظ PDF</button>
+      <button type="button" id="btnClearMonthlyGrades" class="monthly-btn monthly-btn-clear" onclick="monthlyClearGrades()">🗑️ تفريغ الدرجات فقط</button>
+    </div>
+
+    <div class="monthly-sheet-wrap">
+      <div class="monthly-sheet" id="monthlySheetPaper">
+        <!-- الترويسة -->
+        <div class="header">
+          <div class="header-right">
+            <div>الجمهورية اليمنية</div>
+            <div>مكتب التربية والتعليم م/ <span class="editable" data-monthly-meta="office" contenteditable="true">....................</span></div>
+            <div>إدارة التربية والتعليم م/ <span class="editable" data-monthly-meta="directorate" contenteditable="true">....................</span></div>
+            <div>مدرسة: <span class="editable" data-monthly-meta="school" contenteditable="true">....................</span></div>
+          </div>
+
+          <div class="header-center">
+            <div class="basmala">بسم الله الرحمن الرحيم</div>
+            <!-- شعار الجمهورية اليمنية SVG مبسط -->
+            <svg width="65" height="45" viewBox="0 0 100 70">
+              <path d="M50 10 C40 10, 35 20, 35 30 L20 25 L25 45 L38 42 L42 60 L58 60 L62 42 L75 45 L80 25 L65 30 C65 20, 60 10, 50 10 Z" fill="#b7950b" stroke="#7d6608" stroke-width="2"/>
+              <rect x="43" y="26" width="14" height="18" fill="#fff" stroke="#000" stroke-width="1"/>
+              <rect x="43" y="26" width="14" height="6" fill="#ce1126"/>
+              <rect x="43" y="38" width="14" height="6" fill="#000"/>
+            </svg>
+          </div>
+
+          <div class="header-left">
+            <div>الصف : <span class="editable" data-monthly-meta="grade" contenteditable="true">....................</span></div>
+            <div>الشعبة : ( <span class="editable" data-monthly-meta="section" contenteditable="true">&nbsp;&nbsp;&nbsp;</span> )</div>
+            <div>المادة : <span class="editable" data-monthly-meta="subject" contenteditable="true">....................</span></div>
+            <div>التاريخ : <span class="editable" data-monthly-meta="date" contenteditable="true">&nbsp;&nbsp; / &nbsp;&nbsp; / &nbsp;&nbsp;&nbsp;&nbsp;م</span></div>
+          </div>
+        </div>
+
+        <!-- العنوان -->
+        <div class="title-bar">
+          كشف رصد أعمال السنة للعام الدراسي <span class="editable" data-monthly-meta="year" contenteditable="true">&nbsp;&nbsp;&nbsp;&nbsp; / &nbsp;&nbsp;&nbsp;&nbsp;</span>م الفصل الدراسي <span class="editable" data-monthly-meta="term" contenteditable="true">............</span>
+        </div>
+
+        <!-- جدول الرصد -->
+        <table id="monthlyGradesTable">
+          <thead>
+            <tr>
+              <th rowspan="3" class="col-id">م</th>
+              <th rowspan="3" class="col-name">الاســـــــــــــــــــــم</th>
+              <th colspan="5">شهر <span class="editable" data-monthly-meta="month1" contenteditable="true">....................</span></th>
+              <th colspan="5">شهر <span class="editable" data-monthly-meta="month2" contenteditable="true">....................</span></th>
+              <th colspan="5">شهر <span class="editable" data-monthly-meta="month3" contenteditable="true">....................</span></th>
+              <th rowspan="3" class="col-avg"><div class="vertical-text">المحصلة</div></th>
+              <th rowspan="3" class="col-final"><div class="vertical-text">نهاية الفصل</div></th>
+            </tr>
+            <tr>
+              <!-- الشهر الأول -->
+              <th class="col-grade"><div class="vertical-text">واجبات</div></th>
+              <th class="col-grade"><div class="vertical-text">شفوي</div></th>
+              <th class="col-grade"><div class="vertical-text">مواظبة</div></th>
+              <th class="col-grade"><div class="vertical-text">تحريري</div></th>
+              <th class="col-total"><div class="vertical-text">المجموع</div></th>
+              <!-- الشهر الثاني -->
+              <th class="col-grade"><div class="vertical-text">واجبات</div></th>
+              <th class="col-grade"><div class="vertical-text">شفوي</div></th>
+              <th class="col-grade"><div class="vertical-text">مواظبة</div></th>
+              <th class="col-grade"><div class="vertical-text">تحريري</div></th>
+              <th class="col-total"><div class="vertical-text">المجموع</div></th>
+              <!-- الشهر الثالث -->
+              <th class="col-grade"><div class="vertical-text">واجبات</div></th>
+              <th class="col-grade"><div class="vertical-text">شفوي</div></th>
+              <th class="col-grade"><div class="vertical-text">مواظبة</div></th>
+              <th class="col-grade"><div class="vertical-text">تحريري</div></th>
+              <th class="col-total"><div class="vertical-text">المجموع</div></th>
+            </tr>
+            <tr class="sub-header-num">
+              <!-- الدرجات القصوى للشهر 1 -->
+              <th>20</th><th>20</th><th>20</th><th>40</th><th>100</th>
+              <!-- الدرجات القصوى للشهر 2 -->
+              <th>20</th><th>20</th><th>20</th><th>40</th><th>100</th>
+              <!-- الدرجات القصوى للشهر 3 -->
+              <th>20</th><th>20</th><th>20</th><th>40</th><th>100</th>
+            </tr>
+          </thead>
+          <tbody id="monthlyTableBody">
+            <!-- يتم توليد 30 صفاً فارغاً تلقائياً عبر JavaScript -->
+          </tbody>
+        </table>
+
+        <!-- التذييل -->
+        <div class="footer">
+          <div class="teacher-sign">
+            <div>مدرس المادة</div>
+            <div class="editable" data-monthly-meta="teacher" contenteditable="true" style="margin-top: 4px;">....................</div>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 </main>
@@ -3967,6 +4329,7 @@ function switchToTab(tabName){
   const editSec = document.getElementById('tab-edit');
   const prevSec = document.getElementById('tab-preview');
   const anSec = document.getElementById('tab-analysis');
+  const monthlySec = document.getElementById('tab-monthly');
 
   if(editSec){
     editSec.hidden = (tabName !== 'edit');
@@ -3980,12 +4343,21 @@ function switchToTab(tabName){
     anSec.hidden = (tabName !== 'analysis');
     anSec.style.display = (tabName === 'analysis') ? 'block' : 'none';
   }
+  if(monthlySec){
+    monthlySec.hidden = (tabName !== 'monthly');
+    monthlySec.style.display = (tabName === 'monthly') ? 'flex' : 'none';
+  }
 
   if(tabName === 'preview') {
     bindMetaValues();
     bindStyleValues();
     refreshTemplateSelect();
     renderPreview();
+  }
+  if(tabName === 'monthly') {
+    if(typeof initMonthlyGradesTable === 'function'){
+      initMonthlyGradesTable();
+    }
   }
   if(tabName === 'analysis') {
     if(typeof initAnalysisTable === 'function'){
@@ -4013,7 +4385,7 @@ function switchToTab(tabName){
   }
   const mainEl = $('main');
   if(mainEl){
-    if(tabName === 'analysis'){
+    if(tabName === 'analysis' || tabName === 'monthly'){
       mainEl.classList.add('wide-main');
     } else {
       mainEl.classList.remove('wide-main');
@@ -4028,6 +4400,10 @@ function switchToPreviewTab(){
 
 function switchToAnalysisTab(){
   switchToTab('analysis');
+}
+
+function switchToMonthlyTab(){
+  switchToTab('monthly');
 }
 
 // استماع للنقر على التبويبات سواء نقر المستخدم على الزر أو الأيقونة أو النص
@@ -4054,11 +4430,15 @@ document.addEventListener('click', e => {
   }
 });
 
-// استعادة آخر تبويب كان نشطاً
+// استعادة التبويب المطلوب من الرابط (?tab=...) أو آخر تبويب نشط
 try {
+  const urlTab = new URLSearchParams(window.location.search).get('tab');
   const savedTab = sessionStorage.getItem("anwer_active_tab");
-  if(savedTab && ["edit", "preview", "analysis"].includes(savedTab)){
-    switchToTab(savedTab);
+  const initialTab = (urlTab && ["edit", "preview", "analysis", "monthly"].includes(urlTab))
+    ? urlTab
+    : (savedTab && ["edit", "preview", "analysis", "monthly"].includes(savedTab) ? savedTab : "");
+  if(initialTab){
+    switchToTab(initialTab);
   }
 } catch(e){}
 
@@ -6018,6 +6398,226 @@ window.zoomOutPreview = zoomOutPreview;
 window.resetPreviewZoom = resetPreviewZoom;
 window.scrollToElement = scrollToElement;
 
+/* ============ كشف الدرجات الشهرية (قالب فارغ - رصد أعمال السنة) ============ */
+const MONTHLY_LS_KEY = 'anwer_monthly_grades_blank_v1';
+let _monthlyInitialized = false;
+let _monthlyClearArmedTimer = null;
+
+function createEmptyMonthlyStudents(count = 30){
+  return Array.from({ length: count }, () => ({
+    name: '',
+    m1: ['', '', '', ''],
+    m2: ['', '', '', ''],
+    m3: ['', '', '', ''],
+    final: ''
+  }));
+}
+
+function monthlyCalculateRow(row){
+  if(!row) return;
+  let validMonthsSum = 0;
+  let validMonthsCount = 0;
+
+  for(let m = 1; m <= 3; m++){
+    const inputs = row.querySelectorAll(`.m${m}`);
+    const totalCell = row.querySelector(`.total-m${m}`);
+    if(!totalCell) continue;
+
+    let monthSum = 0;
+    let hasAnyValue = false;
+
+    inputs.forEach(cell => {
+      const rawText = cell.innerText.trim().replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d));
+      if(rawText !== '' && !isNaN(parseFloat(rawText))){
+        monthSum += parseFloat(rawText);
+        hasAnyValue = true;
+      }
+    });
+
+    if(hasAnyValue){
+      monthSum = Math.round(monthSum * 10) / 10;
+      if(monthSum < 50){
+        totalCell.innerHTML = `<span class="low-score">${monthSum}</span>`;
+      } else {
+        totalCell.innerHTML = `<span class="normal-score">${monthSum}</span>`;
+      }
+      validMonthsSum += monthSum;
+      validMonthsCount++;
+    } else {
+      totalCell.innerHTML = '';
+    }
+  }
+
+  const avgCell = row.querySelector('.avg-cell');
+  if(avgCell){
+    if(validMonthsCount > 0){
+      const average = validMonthsSum / validMonthsCount;
+      avgCell.innerText = Number.isInteger(average) ? String(average) : average.toFixed(1);
+    } else {
+      avgCell.innerText = '';
+    }
+  }
+}
+
+function saveMonthlySheetLocal(){
+  try {
+    const tbody = document.getElementById('monthlyTableBody');
+    const paper = document.getElementById('monthlySheetPaper');
+    if(!tbody || !paper) return;
+    const meta = {};
+    paper.querySelectorAll('[data-monthly-meta]').forEach(el => {
+      meta[el.dataset.monthlyMeta] = el.innerText;
+    });
+    const rows = Array.from(tbody.querySelectorAll('tr')).map(row => {
+      const nameEl = row.querySelector('.student-name');
+      const getM = m => Array.from(row.querySelectorAll(`.m${m}`)).map(c => c.innerText.trim());
+      const finalEl = row.querySelector('.col-final');
+      return {
+        name: nameEl ? nameEl.innerText.trim() : '',
+        m1: getM(1),
+        m2: getM(2),
+        m3: getM(3),
+        final: finalEl ? finalEl.innerText.trim() : ''
+      };
+    });
+    localStorage.setItem(MONTHLY_LS_KEY, JSON.stringify({ meta, rows }));
+  } catch(e){}
+}
+
+function initMonthlyGradesTable(){
+  const tbody = document.getElementById('monthlyTableBody');
+  const paper = document.getElementById('monthlySheetPaper');
+  if(!tbody || !paper) return;
+  if(_monthlyInitialized && tbody.children.length > 0) return;
+  _monthlyInitialized = true;
+
+  let studentsData = createEmptyMonthlyStudents(30);
+  try {
+    const savedRaw = localStorage.getItem(MONTHLY_LS_KEY);
+    if(savedRaw){
+      const parsed = JSON.parse(savedRaw);
+      if(parsed && parsed.meta){
+        paper.querySelectorAll('[data-monthly-meta]').forEach(el => {
+          const k = el.dataset.monthlyMeta;
+          if(k && typeof parsed.meta[k] === 'string' && parsed.meta[k].length > 0){
+            el.innerText = parsed.meta[k];
+          }
+        });
+      }
+      if(parsed && Array.isArray(parsed.rows) && parsed.rows.length > 0){
+        studentsData = parsed.rows.slice(0, 30);
+        while(studentsData.length < 30){
+          studentsData.push({ name: '', m1: ['', '', '', ''], m2: ['', '', '', ''], m3: ['', '', '', ''], final: '' });
+        }
+      }
+    }
+  } catch(e){}
+
+  tbody.innerHTML = '';
+  studentsData.forEach((student, index) => {
+    const tr = document.createElement('tr');
+    let rowHTML = `
+      <td>${index + 1}</td>
+      <td class="student-name" contenteditable="true" oninput="saveMonthlySheetLocal()">${esc(student.name || '')}</td>
+    `;
+
+    [student.m1 || ['','','',''], student.m2 || ['','','',''], student.m3 || ['','','','']].forEach((monthGrades, mIndex) => {
+      for(let g = 0; g < 4; g++){
+        const val = monthGrades[g] != null ? monthGrades[g] : '';
+        rowHTML += `<td contenteditable="true" class="grade-input m${mIndex + 1}" oninput="monthlyCalculateRow(this.parentElement); saveMonthlySheetLocal();">${esc(val)}</td>`;
+      }
+      rowHTML += `<td class="month-total total-m${mIndex + 1}"></td>`;
+    });
+
+    rowHTML += `
+      <td class="col-avg avg-cell"></td>
+      <td class="col-final" contenteditable="true" oninput="saveMonthlySheetLocal()">${esc(student.final || '')}</td>
+    `;
+
+    tr.innerHTML = rowHTML;
+    tbody.appendChild(tr);
+    monthlyCalculateRow(tr);
+  });
+
+  paper.querySelectorAll('[data-monthly-meta]').forEach(el => {
+    if(el.dataset.boundMonthly) return;
+    el.dataset.boundMonthly = '1';
+    el.addEventListener('focus', () => {
+      const txt = el.innerText.replace(/\u00a0/g, ' ').trim();
+      if(!txt || /^[./\sم]+$/.test(txt)){
+        try {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          const sel = window.getSelection();
+          if(sel){ sel.removeAllRanges(); sel.addRange(range); }
+        } catch(err){}
+      }
+    });
+    el.addEventListener('input', () => saveMonthlySheetLocal());
+  });
+}
+
+function monthlyClearGrades(){
+  const btn = document.getElementById('btnClearMonthlyGrades');
+  if(btn && btn.dataset.armed !== '1'){
+    btn.dataset.armed = '1';
+    btn.innerText = '⚠️ اضغط مجدداً لتأكيد تفريغ الدرجات';
+    if(_monthlyClearArmedTimer) clearTimeout(_monthlyClearArmedTimer);
+    _monthlyClearArmedTimer = setTimeout(() => {
+      btn.dataset.armed = '';
+      btn.innerText = '🗑️ تفريغ الدرجات فقط';
+    }, 4000);
+    return;
+  }
+  if(_monthlyClearArmedTimer) clearTimeout(_monthlyClearArmedTimer);
+  if(btn){
+    btn.dataset.armed = '';
+    btn.innerText = '🗑️ تفريغ الدرجات فقط';
+  }
+  const tbody = document.getElementById('monthlyTableBody');
+  if(!tbody) return;
+  tbody.querySelectorAll('tr').forEach(row => {
+    row.querySelectorAll('.grade-input, .col-final').forEach(cell => {
+      cell.innerText = '';
+    });
+    monthlyCalculateRow(row);
+  });
+  saveMonthlySheetLocal();
+  if(typeof toast === 'function') toast('✅ تم تفريغ جميع الدرجات من الكشف مع الإبقاء على الأسماء', 'ok');
+}
+
+function printMonthlySheet(){
+  const sheet = document.getElementById('monthlySheetPaper');
+  const printRoot = document.getElementById('printRoot');
+  if(!sheet || !printRoot){
+    window.print();
+    return;
+  }
+  printRoot.innerHTML = '';
+  const clone = sheet.cloneNode(true);
+  clone.removeAttribute('id');
+  clone.querySelectorAll('[contenteditable]').forEach(el => el.removeAttribute('contenteditable'));
+  printRoot.appendChild(clone);
+  document.body.classList.remove('print-mode-analysis');
+  document.body.classList.add('print-mode-monthly');
+
+  const cleanup = () => {
+    document.body.classList.remove('print-mode-monthly');
+    printRoot.innerHTML = '';
+    window.removeEventListener('afterprint', cleanup);
+  };
+  window.addEventListener('afterprint', cleanup);
+  setTimeout(() => window.print(), 60);
+  setTimeout(cleanup, 3000);
+}
+
+window.switchToMonthlyTab = switchToMonthlyTab;
+window.initMonthlyGradesTable = initMonthlyGradesTable;
+window.monthlyCalculateRow = monthlyCalculateRow;
+window.monthlyClearGrades = monthlyClearGrades;
+window.printMonthlySheet = printMonthlySheet;
+window.saveMonthlySheetLocal = saveMonthlySheetLocal;
+
 function init(){
   initClassicLayout();
   bindMetaValues();
@@ -6031,6 +6631,7 @@ function init(){
     for(let i = 0; i < 5; i++) addStudentRow();
   }
   calculateAll();
+  initMonthlyGradesTable();
   if(isAppStandalone() && btnHeaderInstall){
     btnHeaderInstall.style.display = 'none';
   }

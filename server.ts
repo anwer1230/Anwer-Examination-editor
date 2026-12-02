@@ -36,6 +36,7 @@ import {
   saveUploadedStudioAudio,
   startHtmlToVideoRender,
 } from './server/studio_engine.ts';
+import { mountSlideforgeRoutes } from './server/slideforge_mount.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -908,6 +909,8 @@ const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 
 
 async function startServer() {
   const app = express();
+
+  mountSlideforgeRoutes(app);
 
   app.use(express.json({ limit: '25mb' }));
   app.use(express.urlencoded({ extended: true, limit: '25mb' }));

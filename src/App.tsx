@@ -34,7 +34,8 @@ type EduToolId =
   | 'school_reports'
   | 'exam_editor'
   | 'activities_portfolio'
-  | 'presentation_studio';
+  | 'presentation_studio'
+  | 'slideforge_advanced';
 
 interface EduToolConfig {
   id: EduToolId;
@@ -65,7 +66,20 @@ const PRESENTATION_STUDIO_TOOL: EduToolConfig = {
     { label: 'تحويل PDF إلى Word (جداول)', path: '/presentation_studio?tab=pdf_word' },
     { label: 'محول HTML والأكواد', path: '/presentation_studio?tab=docs' },
     { label: 'محول HTML إلى فيديو MP4', path: '/presentation_studio?tab=video' },
+    { label: 'وضيفة العروض المتقدمه', path: '/slideforge/' },
   ],
+};
+
+const ADVANCED_SLIDEFORGE_TOOL: EduToolConfig = {
+  id: 'slideforge_advanced',
+  title: 'وضيفة العروض المتقدمه',
+  shortTitle: 'وضيفة العروض المتقدمه',
+  description: 'استوديو العروض الذكية: إنشاء عروض PowerPoint من النص وPDF وHTML والقوالب الرسمية وكانفا',
+  path: '/slideforge/',
+  accentHex: '#18734c',
+  headerGradient: 'linear-gradient(135deg, #18734c, #0e5236)',
+  supportsPrintActions: false,
+  icon: Presentation,
 };
 
 const EDU_TOOLS: EduToolConfig[] = [
@@ -106,12 +120,16 @@ const EDU_TOOLS: EduToolConfig[] = [
     id: 'exam_editor',
     title: 'محرر الاختبارات أنور الصبري',
     shortTitle: 'محرر الاختبارات',
-    description: 'إنشاء وتحرير الاختبارات المدرسية بالقوالب الجاهزة وتحليل النتائج وتصدير PDF',
+    description: 'إنشاء وتحرير الاختبارات المدرسية بالقوالب الجاهزة وتحليل النتائج وكشف الدرجات الشهرية وتصدير PDF',
     path: '/exam_editor/',
     accentHex: '#1a5276',
     headerGradient: 'linear-gradient(135deg, #1a5276, #2874a6)',
     supportsPrintActions: false,
     icon: FileSignature,
+    subLinks: [
+      { label: 'محرر الاختبارات', path: '/exam_editor/' },
+      { label: 'كشف الدرجات الشهرية', path: '/exam_editor/?tab=monthly' },
+    ],
   },
   {
     id: 'activities_portfolio',
@@ -666,7 +684,7 @@ export default function App() {
               <span>فتح استوديو العروض والمستندات الاحترافي</span>
             </button>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
               <button
                 type="button"
                 onClick={() => openTool(PRESENTATION_STUDIO_TOOL, '/presentation_studio?tab=canva')}
@@ -706,6 +724,15 @@ export default function App() {
               >
                 <Film className="w-4 h-4 shrink-0" />
                 <span>محول HTML إلى فيديو MP4</span>
+              </button>
+              <button
+                type="button"
+                id="btnOpenAdvancedSlideforge"
+                onClick={() => openTool(ADVANCED_SLIDEFORGE_TOOL, '/slideforge/')}
+                className="bg-white border border-emerald-300 hover:border-emerald-600 text-[#18734c] rounded-xl px-4 py-3 text-xs font-extrabold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <Sparkles className="w-4 h-4 shrink-0" />
+                <span>وضيفة العروض المتقدمه</span>
               </button>
             </div>
           </div>
@@ -834,6 +861,27 @@ export default function App() {
                   بطاقات تنفيذ برامج النشاط الطلابي الرسمية المعبأة وجاهزة للطباعة
                 </span>
               </button>
+
+              <button
+                type="button"
+                id="btnOpenMonthlyGradesSheet"
+                onClick={() => openTool(EDU_TOOLS[3], '/exam_editor/?tab=monthly')}
+                className="bg-white p-5 rounded-xl border text-center flex flex-col items-center justify-center gap-3 hover:shadow-md transition-transform duration-150 hover:-translate-y-0.5 cursor-pointer md:col-span-2"
+                style={{ borderColor: '#1a5276' }}
+              >
+                <span
+                  className="w-14 h-14 rounded-full flex items-center justify-center"
+                  style={{ backgroundColor: 'rgba(26,82,118,0.12)', color: '#1a5276' }}
+                >
+                  <ClipboardList className="w-7 h-7" />
+                </span>
+                <span className="text-base font-extrabold text-slate-900">
+                  كشف الدرجات الشهرية (قالب فارغ)
+                </span>
+                <span className="text-xs text-slate-600 leading-relaxed max-w-md">
+                  كشف رصد أعمال السنة لثلاثة أشهر (واجبات، شفوي، مواظبة، تحريري) مع احتساب المجموع والمحصلة والدائرة الحمراء وتفريغ الدرجات والطباعة A4
+                </span>
+              </button>
             </div>
           </div>
         </div>
@@ -870,6 +918,30 @@ export default function App() {
               </div>
 
               <div className="flex items-center gap-2 shrink-0">
+                {activeTool.id === 'exam_editor' && (
+                  <div className="hidden xl:flex items-center gap-1.5 ml-2">
+                    {[
+                      { label: 'محرر الاختبارات', path: '/exam_editor/?tab=edit' },
+                      { label: 'المعاينة والطباعة', path: '/exam_editor/?tab=preview' },
+                      { label: 'التحليل الآلي للدرجات', path: '/exam_editor/?tab=analysis' },
+                      { label: 'كشف الدرجات الشهرية', path: '/exam_editor/?tab=monthly' },
+                    ].map((tabItem) => (
+                      <button
+                        key={tabItem.path}
+                        type="button"
+                        onClick={() => setActiveToolPath(tabItem.path)}
+                        className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          activeToolPath === tabItem.path || (activeToolPath === '/exam_editor/' && tabItem.path === '/exam_editor/?tab=edit')
+                            ? 'bg-white text-slate-900'
+                            : 'bg-white/15 text-white hover:bg-white/25'
+                        }`}
+                      >
+                        {tabItem.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
                 {activeTool.id === 'presentation_studio' && (
                   <div className="hidden xl:flex items-center gap-1.5 ml-2">
                     {[
@@ -879,6 +951,7 @@ export default function App() {
                       { label: 'تحليل وتحديث PPTX', path: '/presentation_studio?tab=analyze' },
                       { label: 'محول HTML والأكواد', path: '/presentation_studio?tab=docs' },
                       { label: 'HTML إلى فيديو', path: '/presentation_studio?tab=video' },
+                      { label: 'وضيفة العروض المتقدمه', path: '/slideforge/' },
                     ].map((tabItem) => (
                       <button
                         key={tabItem.path}
@@ -917,6 +990,31 @@ export default function App() {
               </div>
             </div>
 
+            {/* Exam Editor sub-tabs on smaller screens */}
+            {activeTool.id === 'exam_editor' && (
+              <div className="xl:hidden px-4 py-2 border-t border-white/15 flex flex-wrap items-center gap-1.5">
+                {[
+                  { label: 'محرر الاختبارات', path: '/exam_editor/?tab=edit' },
+                  { label: 'المعاينة والطباعة', path: '/exam_editor/?tab=preview' },
+                  { label: 'التحليل الآلي للدرجات', path: '/exam_editor/?tab=analysis' },
+                  { label: 'كشف الدرجات الشهرية', path: '/exam_editor/?tab=monthly' },
+                ].map((tabItem) => (
+                  <button
+                    key={tabItem.path}
+                    type="button"
+                    onClick={() => setActiveToolPath(tabItem.path)}
+                    className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      activeToolPath === tabItem.path || (activeToolPath === '/exam_editor/' && tabItem.path === '/exam_editor/?tab=edit')
+                        ? 'bg-white text-slate-900'
+                        : 'bg-white/15 text-white hover:bg-white/25'
+                    }`}
+                  >
+                    {tabItem.label}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {/* Presentation Studio sub-tabs on smaller screens */}
             {activeTool.id === 'presentation_studio' && (
               <div className="xl:hidden px-4 py-2 border-t border-white/15 flex flex-wrap items-center gap-1.5">
@@ -927,6 +1025,7 @@ export default function App() {
                   { label: 'تحليل وتحديث PPTX', path: '/presentation_studio?tab=analyze' },
                   { label: 'محول HTML والأكواد', path: '/presentation_studio?tab=docs' },
                   { label: 'HTML إلى فيديو', path: '/presentation_studio?tab=video' },
+                  { label: 'وضيفة العروض المتقدمه', path: '/slideforge/' },
                 ].map((tabItem) => (
                   <button
                     key={tabItem.path}
@@ -1149,7 +1248,7 @@ export default function App() {
             <iframe
               ref={iframeRef}
               key={
-                activeTool.id === 'presentation_studio'
+                activeTool.id === 'presentation_studio' || activeTool.id === 'slideforge_advanced'
                   ? activeToolPath
                   : activeTool.id
               }
