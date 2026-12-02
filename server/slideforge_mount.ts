@@ -7,7 +7,10 @@ import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
 import { extractFileContent } from './studio_engine.ts';
 
+import * as cheerio from 'cheerio';
+
 const require = createRequire(import.meta.url);
+const JSZip = require('jszip');
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -20,9 +23,32 @@ const { handleCanvaRoute } = require('../slideforge/canva-routes.js');
 const SLIDEFORGE_PUBLIC = path.join(ROOT_DIR, 'public', 'slideforge');
 const SLIDEFORGE_OUT = path.join(ROOT_DIR, 'data', 'slideforge_generated');
 const MAX_BODY = 48 * 1024 * 1024;
+const CLEANUP_TTL_MS = 2 * 60 * 60 * 1000;
 
 fs.mkdirSync(SLIDEFORGE_OUT, { recursive: true });
 const canva = new CanvaClient();
+
+function cleanupGenerated(): void {
+  try {
+    const now = Date.now();
+    for (const entry of fs.readdirSync(SLIDEFORGE_OUT, { withFileTypes: true })) {
+      const fullPath = path.join(SLIDEFORGE_OUT, entry.name);
+      try {
+        const st = fs.statSync(fullPath);
+        if (now - st.mtimeMs > CLEANUP_TTL_MS) {
+          fs.rmSync(fullPath, { recursive: true, force: true });
+        }
+      } catch {
+        // ignore individual entry errors
+      }
+    }
+  } catch {
+    // ignore cleanup scan errors
+  }
+}
+
+cleanupGenerated();
+setInterval(cleanupGenerated, 30 * 60 * 1000).unref();
 
 const SLIDEFORGE_MIME: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -76,9 +102,22 @@ function safeName(v: unknown): string {
 
 interface SlideforgeSlide {
   type?: string;
+  layout?: string;
   title: string;
   subtitle?: string;
   bullets?: string[];
+  code?: string;
+  note?: string;
+  table?: {
+    headers?: string[];
+    rows?: string[][];
+  };
+  chart?: {
+    type?: string;
+    title?: string;
+    labels?: string[];
+    values?: number[];
+  };
   keywords?: string[];
   visual_data?: string;
   visual?: string;
@@ -94,9 +133,41 @@ function validateDeck(input: unknown): SlideforgeSlide[] {
     if (!s || typeof s !== 'object' || typeof (s as SlideforgeSlide).title !== 'string') {
       throw Error(`عنوان الشريحة ${i + 1} غير صالح.`);
     }
-    const bullets = (s as SlideforgeSlide).bullets;
-    if (bullets !== undefined && (!Array.isArray(bullets) || bullets.some((x) => typeof x !== 'string'))) {
+    const slide = s as SlideforgeSlide;
+    if (slide.bullets !== undefined && (!Array.isArray(slide.bullets) || slide.bullets.some((x) => typeof x !== 'string'))) {
       throw Error(`نقاط الشريحة ${i + 1} غير صالحة.`);
+    }
+    if (slide.code !== undefined && typeof slide.code !== 'string') {
+      throw Error(`كتلة الكود في الشريحة ${i + 1} غير صالحة.`);
+    }
+    if (slide.note !== undefined && typeof slide.note !== 'string') {
+      throw Error(`الملاحظة السفلية في الشريحة ${i + 1} غير صالحة.`);
+    }
+    if (slide.table !== undefined) {
+      if (!slide.table || typeof slide.table !== 'object') {
+        throw Error(`بيانات الجدول في الشريحة ${i + 1} غير صالحة.`);
+      }
+      if (slide.table.headers !== undefined && (!Array.isArray(slide.table.headers) || slide.table.headers.some((h) => typeof h !== 'string'))) {
+        throw Error(`عناوين الجدول في الشريحة ${i + 1} غير صالحة.`);
+      }
+      if (
+        slide.table.rows !== undefined &&
+        (!Array.isArray(slide.table.rows) ||
+          slide.table.rows.some((r) => !Array.isArray(r) || r.some((cell) => typeof cell !== 'string')))
+      ) {
+        throw Error(`صفوف الجدول في الشريحة ${i + 1} غير صالحة.`);
+      }
+    }
+    if (slide.chart !== undefined) {
+      if (!slide.chart || typeof slide.chart !== 'object') {
+        throw Error(`بيانات الرسم البياني في الشريحة ${i + 1} غير صالحة.`);
+      }
+      if (slide.chart.labels !== undefined && !Array.isArray(slide.chart.labels)) {
+        throw Error(`تسميات الرسم البياني في الشريحة ${i + 1} غير صالحة.`);
+      }
+      if (slide.chart.values !== undefined && !Array.isArray(slide.chart.values)) {
+        throw Error(`قيم الرسم البياني في الشريحة ${i + 1} غير صالحة.`);
+      }
     }
   }
   return slides as SlideforgeSlide[];
@@ -364,6 +435,243 @@ function downloadSlideforgeFile(res: Response, pathname: string) {
   });
 }
 
+function detectTextDir(text: string): 'rtl' | 'ltr' {
+  const ar = (text.match(/[\u0600-\u06FF]/g) || []).length;
+  const en = (text.match(/[A-Za-z]/g) || []).length;
+  if (ar === 0) return 'ltr';
+  return ar >= en * 0.45 ? 'rtl' : 'ltr';
+}
+
+function resolveZipTarget(baseDir: string, target: string): string {
+  const joined = path.posix.normalize(path.posix.join(baseDir, target));
+  return joined.replace(/^\/+/, '');
+}
+
+const IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+};
+
+async function parsePptxForViewer(buffer: Buffer, fileName: string) {
+  if (buffer.length < 128 || buffer.length > 25 * 1024 * 1024) {
+    throw Error('حجم ملف PowerPoint يجب أن يكون أقل من 25 ميغابايت.');
+  }
+  const zip = await JSZip.loadAsync(buffer, { checkCRC32: false, createFolders: false });
+  if (!zip.file('[Content_Types].xml') || !zip.file('ppt/presentation.xml')) {
+    throw Error('الملف المرفوع ليس ملف PowerPoint (.pptx) صالحًا.');
+  }
+
+  const presXml = await zip.file('ppt/presentation.xml').async('string');
+  const $pres = cheerio.load(presXml, { xmlMode: true });
+  const sldSz = $pres('p\\:sldSz, sldSz').first();
+  const slideW = Number(sldSz.attr('cx') || 12192000) || 12192000;
+  const slideH = Number(sldSz.attr('cy') || 6858000) || 6858000;
+
+  const presRelsXml = zip.file('ppt/_rels/presentation.xml.rels')
+    ? await zip.file('ppt/_rels/presentation.xml.rels').async('string')
+    : '';
+  const presRels = new Map<string, string>();
+  if (presRelsXml) {
+    const $rels = cheerio.load(presRelsXml, { xmlMode: true });
+    $rels('Relationship').each((_i, el) => {
+      const id = $rels(el).attr('Id');
+      const target = $rels(el).attr('Target');
+      if (id && target) presRels.set(id, resolveZipTarget('ppt', target));
+    });
+  }
+
+  const orderedSlidePaths: string[] = [];
+  $pres('p\\:sldIdLst p\\:sldId, sldIdLst sldId').each((_i, el) => {
+    const rid = $pres(el).attr('r:id') || $pres(el).attr('id');
+    const target = rid ? presRels.get(rid) : undefined;
+    if (target && zip.file(target)) orderedSlidePaths.push(target);
+  });
+
+  if (!orderedSlidePaths.length) {
+    Object.keys(zip.files)
+      .filter((name) => /^ppt\/slides\/slide\d+\.xml$/i.test(name))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+      .forEach((name) => orderedSlidePaths.push(name));
+  }
+
+  let defaultBg = '#FFFFFF';
+  const themeEntry = Object.keys(zip.files).find((n) => /^ppt\/theme\/theme\d+\.xml$/i.test(n));
+  if (themeEntry) {
+    const themeXml = await zip.file(themeEntry).async('string');
+    const m = themeXml.match(/<a:lt1\b[^>]*>[\s\S]*?<a:(?:srgbClr|sysClr)\b[^>]*?\b(?:lastClr|val)=["']([0-9a-f]{6})["']/i);
+    if (m) defaultBg = `#${m[1].toUpperCase()}`;
+  }
+
+  const pct = (emu: number, total: number) => Math.max(0, Math.min(100, Number(((emu / total) * 100).toFixed(2))));
+
+  const parsedSlides = [];
+  for (const [idx, slidePath] of orderedSlidePaths.slice(0, 40).entries()) {
+    const xml = await zip.file(slidePath).async('string');
+    const $s = cheerio.load(xml, { xmlMode: true });
+    const slideDir = path.posix.dirname(slidePath);
+    const relsPath = path.posix.join(slideDir, '_rels', `${path.posix.basename(slidePath)}.rels`);
+    const slideRels = new Map<string, string>();
+    if (zip.file(relsPath)) {
+      const $sr = cheerio.load(await zip.file(relsPath).async('string'), { xmlMode: true });
+      $sr('Relationship').each((_i, el) => {
+        const id = $sr(el).attr('Id');
+        const target = $sr(el).attr('Target');
+        if (id && target) slideRels.set(id, resolveZipTarget(slideDir, target));
+      });
+    }
+
+    let bgHex = defaultBg;
+    const bgClr = $s('p\\:bg a\\:srgbClr, bg srgbClr').first().attr('val');
+    if (bgClr && /^[0-9a-f]{6}$/i.test(bgClr)) bgHex = `#${bgClr.toUpperCase()}`;
+
+    const texts: Array<{
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      paragraphs: Array<{ text: string; dir: 'rtl' | 'ltr'; bold: boolean; fontSize: number; color: string }>;
+    }> = [];
+
+    $s('p\\:spTree > p\\:sp, spTree > sp').each((_i, sp) => {
+      const $sp = $s(sp);
+      const off = $sp.find('p\\:spPr a\\:xfrm a\\:off, spPr xfrm off').first();
+      const ext = $sp.find('p\\:spPr a\\:xfrm a\\:ext, spPr xfrm ext').first();
+      const x = Number(off.attr('x') || 0);
+      const y = Number(off.attr('y') || 0);
+      const w = Number(ext.attr('cx') || slideW * 0.8);
+      const h = Number(ext.attr('cy') || slideH * 0.15);
+
+      const paragraphs: Array<{ text: string; dir: 'rtl' | 'ltr'; bold: boolean; fontSize: number; color: string }> = [];
+      $sp.find('p\\:txBody a\\:p, txBody p').each((_pi, pEl) => {
+        const $p = $s(pEl);
+        let pText = '';
+        let bold = false;
+        let fontSize = 14;
+        let color = '#19261F';
+        $p.find('a\\:r, r').each((_ri, rEl) => {
+          const $r = $s(rEl);
+          const t = $r.find('a\\:t, t').text();
+          pText += t;
+          const rPr = $r.find('a\\:rPr, rPr').first();
+          if (rPr.attr('b') === '1') bold = true;
+          const sz = Number(rPr.attr('sz'));
+          if (sz > 0) fontSize = Math.round(sz / 100);
+          const clr = rPr.find('a\\:solidFill a\\:srgbClr, solidFill srgbClr').first().attr('val');
+          if (clr && /^[0-9a-f]{6}$/i.test(clr)) color = `#${clr.toUpperCase()}`;
+        });
+        const clean = pText.replace(/\s+/g, ' ').trim();
+        if (clean) {
+          paragraphs.push({
+            text: clean,
+            dir: detectTextDir(clean),
+            bold,
+            fontSize,
+            color,
+          });
+        }
+      });
+
+      if (paragraphs.length) {
+        texts.push({
+          x: pct(x, slideW),
+          y: pct(y, slideH),
+          w: Math.max(8, pct(w, slideW)),
+          h: Math.max(5, pct(h, slideH)),
+          paragraphs,
+        });
+      }
+    });
+
+    const images: Array<{ x: number; y: number; w: number; h: number; dataUrl: string }> = [];
+    const picNodes = $s('p\\:spTree > p\\:pic, spTree > pic').toArray();
+    for (const pic of picNodes.slice(0, 12)) {
+      const $pic = $s(pic);
+      const blip = $pic.find('a\\:blip, blip').first();
+      const rid = blip.attr('r:embed') || blip.attr('embed');
+      const mediaPath = rid ? slideRels.get(rid) : undefined;
+      if (!mediaPath || !zip.file(mediaPath)) continue;
+      const ext = path.extname(mediaPath).toLowerCase();
+      const mime = IMAGE_MIME_BY_EXT[ext];
+      if (!mime) continue;
+      const off = $pic.find('a\\:xfrm a\\:off, xfrm off').first();
+      const extEl = $pic.find('a\\:xfrm a\\:ext, xfrm ext').first();
+      const mediaBuf: Buffer = await zip.file(mediaPath).async('nodebuffer');
+      if (mediaBuf.length > 4 * 1024 * 1024) continue;
+      images.push({
+        x: pct(Number(off.attr('x') || 0), slideW),
+        y: pct(Number(off.attr('y') || 0), slideH),
+        w: Math.max(8, pct(Number(extEl.attr('cx') || slideW * 0.3), slideW)),
+        h: Math.max(8, pct(Number(extEl.attr('cy') || slideH * 0.3), slideH)),
+        dataUrl: `data:${mime};base64,${mediaBuf.toString('base64')}`,
+      });
+    }
+
+    const tables: Array<{
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      rows: Array<Array<{ text: string; dir: 'rtl' | 'ltr' }>>;
+    }> = [];
+    $s('p\\:graphicFrame, graphicFrame').each((_gi, gf) => {
+      const $gf = $s(gf);
+      const tbl = $gf.find('a\\:tbl, tbl').first();
+      if (!tbl.length) return;
+      const off = $gf.find('p\\:xfrm a\\:off, xfrm off').first();
+      const extEl = $gf.find('p\\:xfrm a\\:ext, xfrm ext').first();
+      const rows: Array<Array<{ text: string; dir: 'rtl' | 'ltr' }>> = [];
+      tbl.find('a\\:tr, tr').each((_ri, trEl) => {
+        const cells: Array<{ text: string; dir: 'rtl' | 'ltr' }> = [];
+        $s(trEl)
+          .find('a\\:tc, tc')
+          .each((_ci, tcEl) => {
+            const cellText = $s(tcEl)
+              .find('a\\:t, t')
+              .map((_ti, tEl) => $s(tEl).text())
+              .get()
+              .join(' ')
+              .replace(/\s+/g, ' ')
+              .trim();
+            cells.push({ text: cellText, dir: detectTextDir(cellText) });
+          });
+        if (cells.length) rows.push(cells);
+      });
+      if (rows.length) {
+        tables.push({
+          x: pct(Number(off.attr('x') || slideW * 0.06), slideW),
+          y: pct(Number(off.attr('y') || slideH * 0.2), slideH),
+          w: Math.max(20, pct(Number(extEl.attr('cx') || slideW * 0.85), slideW)),
+          h: Math.max(15, pct(Number(extEl.attr('cy') || slideH * 0.5), slideH)),
+          rows,
+        });
+      }
+    });
+
+    const flatParagraphs = texts.flatMap((box) => box.paragraphs.map((p) => p.text));
+    parsedSlides.push({
+      index: idx + 1,
+      background: bgHex,
+      title: flatParagraphs[0] || `شريحة ${idx + 1}`,
+      bullets: flatParagraphs.slice(1, 6),
+      texts,
+      images,
+      tables,
+    });
+  }
+
+  return {
+    fileName,
+    slideWidth: Number((slideW / 914400).toFixed(2)),
+    slideHeight: Number((slideH / 914400).toFixed(2)),
+    slideCount: parsedSlides.length,
+    slides: parsedSlides,
+  };
+}
+
 export function mountSlideforgeRoutes(app: Express): void {
   // Redirect /slideforge -> /slideforge/ (matching exam_editor pattern)
   app.use('/slideforge', (req: Request, res: Response, next: NextFunction) => {
@@ -423,6 +731,29 @@ export function mountSlideforgeRoutes(app: Express): void {
   // Slideforge /api/health
   app.get('/api/health', (_req, res) => {
     send(res, 200, { ok: true, service: 'slideforge', time: new Date().toISOString() });
+  });
+
+  // Slideforge /api/sample
+  app.get('/api/sample', (_req, res) => {
+    serveSlideforgeStatic(res, 'sample-deck.json');
+  });
+
+  // Slideforge /api/view-pptx (inspect & preview any uploaded PPTX up to 25MB)
+  app.post('/api/view-pptx', async (req, res) => {
+    try {
+      const p = JSON.parse(await readBody(req));
+      const rawB64 = String(p.pptxBase64 || '').trim();
+      const base64 = rawB64.includes(',') ? rawB64.split(',')[1] : rawB64;
+      if (!base64 || base64.length > 36 * 1024 * 1024) {
+        throw Error('ملف PowerPoint غير صالح أو يتجاوز الحد المسموح (25MB).');
+      }
+      const buf = Buffer.from(base64, 'base64');
+      const result = await parsePptxForViewer(buf, String(p.fileName || 'presentation.pptx'));
+      send(res, 200, { ok: true, ...result });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'تعذّر قراءة ملف PowerPoint.';
+      send(res, 400, { ok: false, error: msg || 'تعذّر قراءة ملف PowerPoint.' });
+    }
   });
 
   // Slideforge /api/theme (reads raw body before express.json)

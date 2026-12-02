@@ -47,6 +47,7 @@ interface EduToolConfig {
   headerGradient: string;
   supportsPrintActions: boolean;
   icon: React.ComponentType<{ className?: string }>;
+  iconImage?: string;
   subLinks?: Array<{ label: string; path: string }>;
 }
 
@@ -80,6 +81,7 @@ const ADVANCED_SLIDEFORGE_TOOL: EduToolConfig = {
   headerGradient: 'linear-gradient(135deg, #18734c, #0e5236)',
   supportsPrintActions: false,
   icon: Presentation,
+  iconImage: '/assets/aistudio/1796212476805_6a5cf750.jpg',
 };
 
 const EDU_TOOLS: EduToolConfig[] = [
@@ -729,9 +731,13 @@ export default function App() {
                 type="button"
                 id="btnOpenAdvancedSlideforge"
                 onClick={() => openTool(ADVANCED_SLIDEFORGE_TOOL, '/slideforge/')}
-                className="bg-white border border-emerald-300 hover:border-emerald-600 text-[#18734c] rounded-xl px-4 py-3 text-xs font-extrabold flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                className="bg-white border border-emerald-300 hover:border-emerald-600 text-[#18734c] rounded-xl px-4 py-2.5 text-xs font-extrabold flex items-center justify-center gap-2.5 transition-colors cursor-pointer"
               >
-                <Sparkles className="w-4 h-4 shrink-0" />
+                <img
+                  src="/assets/aistudio/1796212476805_6a5cf750.jpg"
+                  alt="وضيفة العروض المتقدمه"
+                  className="w-7 h-7 rounded-lg object-cover shrink-0 shadow-xs"
+                />
                 <span>وضيفة العروض المتقدمه</span>
               </button>
             </div>
@@ -902,7 +908,15 @@ export default function App() {
             {/* Row 1: Identity, Status & Window Controls */}
             <div className="px-4 py-2 flex flex-wrap items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-3 min-w-0">
-                <activeTool.icon className="w-5 h-5 text-[#fcd34d] shrink-0" />
+                {activeTool.iconImage ? (
+                  <img
+                    src={activeTool.iconImage}
+                    alt={activeTool.title}
+                    className="w-7 h-7 rounded-lg object-cover shrink-0 ring-1 ring-white/30"
+                  />
+                ) : (
+                  <activeTool.icon className="w-5 h-5 text-[#fcd34d] shrink-0" />
+                )}
                 <h2 className="text-sm sm:text-base font-extrabold truncate">
                   {activeTool.id === 'activities_portfolio'
                     ? activitiesView === 'cards'
@@ -957,13 +971,20 @@ export default function App() {
                         key={tabItem.path}
                         type="button"
                         onClick={() => setActiveToolPath(tabItem.path)}
-                        className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 ${
                           activeToolPath === tabItem.path
                             ? 'bg-white text-slate-900'
                             : 'bg-white/15 text-white hover:bg-white/25'
                         }`}
                       >
-                        {tabItem.label}
+                        {tabItem.path === '/slideforge/' && (
+                          <img
+                            src="/assets/aistudio/1796212476805_6a5cf750.jpg"
+                            alt=""
+                            className="w-4 h-4 rounded object-cover shrink-0"
+                          />
+                        )}
+                        <span>{tabItem.label}</span>
                       </button>
                     ))}
                   </div>
@@ -1031,13 +1052,20 @@ export default function App() {
                     key={tabItem.path}
                     type="button"
                     onClick={() => setActiveToolPath(tabItem.path)}
-                    className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    className={`px-2.5 py-1 rounded-md text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer inline-flex items-center gap-1.5 ${
                       activeToolPath === tabItem.path
                         ? 'bg-white text-slate-900'
                         : 'bg-white/15 text-white hover:bg-white/25'
                     }`}
                   >
-                    {tabItem.label}
+                    {tabItem.path === '/slideforge/' && (
+                      <img
+                        src="/assets/aistudio/1796212476805_6a5cf750.jpg"
+                        alt=""
+                        className="w-4 h-4 rounded object-cover shrink-0"
+                      />
+                    )}
+                    <span>{tabItem.label}</span>
                   </button>
                 ))}
               </div>
